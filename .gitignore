@@ -1,13 +1,12 @@
-# 编译输出
-bin/
-obj/
+# build output
+build/
 dist/
-RumbleBridge/bin/
-RumbleBridge/build/
-*.user
-*.suo
-.vs/
+*.pdb
 
-# 临时文件
-*.log
-*.bak
+# reference screenshots of the official settings program: they show the machine they were taken on
+doc/ui/
+
+# editor and assistant settings of whoever works here
+.vs/
+.vscode/
+.claude/

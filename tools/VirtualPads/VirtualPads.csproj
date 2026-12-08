@@ -1,0 +1,40 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <!-- also runs on a newer .NET desktop runtime when version 9 is not installed -->
+    <RollForward>Major</RollForward>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ApplicationVisualStyles>true</ApplicationVisualStyles>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+
+    <AssemblyName>VirtualPads</AssemblyName>
+    <RootNamespace>VirtualPads</RootNamespace>
+    <Version>1.0.0</Version>
+    <Product>VirtualPads</Product>
+    <Description>Virtual Xbox 360 pads for game testing</Description>
+    <Copyright>MIT License</Copyright>
+
+    <!-- "dotnet publish" gives one VirtualPads.exe that uses the installed .NET desktop runtime -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <DebugType>embedded</DebugType>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- the window icon in all its sizes; ApplicationIcon above is what Explorer shows -->
+    <EmbeddedResource Include="app.ico" LogicalName="app.ico" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- talks to the ViGEmBus driver (MIT license, see THIRD-PARTY-NOTICES.md) -->
+    <PackageReference Include="Nefarius.ViGEm.Client" Version="1.21.256" />
+  </ItemGroup>
+
+</Project>

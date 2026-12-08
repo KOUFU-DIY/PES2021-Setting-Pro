@@ -1,0 +1,33 @@
+// Resources: the application manifest (visual styles, per-monitor DPI) and version information.
+#include <windows.h>
+#include "version.h"
+
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "app.manifest"
+
+// The application icon (drawn by tools\make-icon.ps1). Its id must stay the lowest: Explorer shows the first icon.
+1 ICON "app.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION APP_VERSION_MAJOR, APP_VERSION_MINOR, APP_VERSION_PATCH, 0
+PRODUCTVERSION APP_VERSION_MAJOR, APP_VERSION_MINOR, APP_VERSION_PATCH, 0
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "PES2021 Settings Pro"
+            VALUE "FileVersion", APP_VERSION_TEXT ".0"
+            VALUE "InternalName", "PES2021SettingsPro"
+            VALUE "OriginalFilename", "PES2021SettingsPro.exe"
+            VALUE "ProductName", "PES2021 Settings Pro"
+            VALUE "ProductVersion", APP_VERSION_TEXT ".0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

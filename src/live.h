@@ -1,0 +1,135 @@
+// Pushing controller settings into a running PES2021.exe so that a restart is not needed.
+// The mechanism and the addresses are described in doc/settings-protocol.md, section 7.
+#pragma once
+#include "devices.h"
+
+class LiveGame {
+public:
+    enum State {
+        NotRunning,
+        NoAccess,       // the process cannot be opened (e.g. it runs elevated and this tool does not)
+        WrongBuild,     // not the analysed PES2021.exe build, nothing is written
+        NotReady,       // still starting up
+        Ready,
+    };
+
+    ~LiveGame() { Close(); }
+    // Finds the game and checks that it is the build the addresses belong to. Cheap enough to call every second or two.
+    State Open();
+    void Close();
+    DWORD Pid() const { return pid_; }
+
+    // The settings as the game holds them in memory (what it read from settings.dat when it started).
+    bool ReadSettings(SettingsData& s) const;
+
+    // How far Apply may go. The game can take a pad onto an empty controller without noticing anything else
+    // ("light"). Everything beyond that needs the game to re-apply its controller settings, which makes it drop
+    // and re-create the devices of all eight controllers: side selections are reset and a running match is
+    // interrupted ("full").
+    enum ApplyMode {
+        LightOnly,  // for what happens by itself (a pad was plugged in): never disturb the pads in use
+        Auto,       // for what the user asked for: light when that is enough, otherwise full
+        Full,       // make the game match all connected pads again, even when it already holds the table
+    };
+
+    struct ApplyResult {
+        State state = NotRunning;
+        bool applied = false;       // the game holds the new controller table
+        bool pending = false;       // written, but the game has not picked it up yet (paused or in the background)
+        bool unchanged = false;     // the game already had this table
+        bool xinput = false;        // the game runs in XInput mode, slot GUIDs cannot take effect until it restarts
+        bool rematched = false;     // full: the game matched all connected pads against the new table again
+        bool light = false;         // done without touching the controllers that already had their pad
+        bool needsFull = false;     // LightOnly: nothing was done, because it takes the full way
+        bool retryLater = false;    // LightOnly: nothing was done, because the game's pads were changing just then
+        std::wstring whyFull;       // what makes the full way necessary
+        bool bound[8] = {};         // after the update: controller n+1 has a device
+        bool translated[8] = {};    // controller n+1's pad is known to the game under another GUID, which was used
+        bool missing[8] = {};       // controller n+1's pad is connected, but the game does not hold it
+        bool announced[8] = {};     // the game was told again that this pad arrived
+        std::wstring conflictWith[8];   // missing because the game holds this other device (path) under the pad's GUID
+        int renamed = 0;            // pads that got another GUID in the game's books, to make room for such a pad
+        SettingsData want = {};     // the table that was given to the game (the file's, with the game's own GUIDs)
+        std::vector<GUID> rebind;   // only without rematching: pads whose slot changed, to be re-plugged if attached
+        std::wstring note;
+    };
+    // Makes the running game adopt the controller table (keyboard + controllers 1..8) of `file`.
+    // attached: the pads connected right now, as this tool sees them.
+    ApplyResult Apply(const SettingsData& file, ApplyMode mode, const std::vector<PadDevice>& attached);
+    // True when the game holds the table and has every connected pad of it on its controller.
+    bool InSync(const SettingsData& file, const std::vector<PadDevice>& attached);
+
+    // A game controller as the game itself holds it.
+    struct GameDevice {
+        int index = 0;          // the game's device number
+        GUID guid = {};         // its DirectInput instance GUID as the game got it when it opened the device
+        bool hasGuid = false;
+        bool connected = false;
+        int slot = -1;          // controller slot (0-based) it is bound to, -1 when none
+        std::wstring path;      // HID interface path: identifies the device whatever its GUID is
+    };
+    // The devices the game currently holds. False when the game is not ready or cannot be read.
+    bool ReadDevices(std::vector<GameDevice>& out);
+
+    // The vibration the game wants on each controller right now: the two motor strengths (0..1) it hands to the
+    // controller's pad every frame. An XInput pad gets both; a DirectInput pad gets nothing an Xbox-type pad
+    // could use (doc/settings-protocol.md, section 7.6).
+    struct Vibration {
+        bool off[8] = {};           // the game's own "controller vibration" option is off
+        float left[8] = {}, right[8] = {};
+    };
+    // Reads it from the game opened by Open(). False when the memory cannot be read. Never writes.
+    bool ReadVibration(Vibration& v) const;
+
+    // Text dump of the game-side structures, for checking the analysis against a live process.
+    std::wstring Diagnostics(bool deep);
+
+    static const wchar_t* StateText(State s);
+
+private:
+    bool Read(uint64_t address, void* buf, size_t size) const;
+    bool Write(uint64_t address, const void* buf, size_t size) const;
+    template <class T> bool ReadValue(uint64_t address, T& v) const { return Read(address, &v, sizeof v); }
+    bool CheckBuild() const;
+    int ResetBindings(const SettingsData& file, bool keepGuidMode);
+    SettingsData Translate(const SettingsData& file, const std::vector<PadDevice>& attached, const std::vector<GameDevice>& game,
+                           ApplyResult* info) const;
+    HWND GameWindow() const;
+    bool AnnounceDevice(const std::wstring& path) const;
+
+    // One entry of the map in which the game's DirectInput layer keeps the devices it has opened.
+    struct MapEntry {
+        uint64_t node = 0;      // address of the tree node
+        GUID key = {};          // the instance GUID the device was opened under
+        uint64_t record = 0;    // the device record
+    };
+    bool ReadDeviceMap(std::vector<MapEntry>& out) const;
+    std::wstring ReadPathAt(uint64_t address) const;
+    int RenameDevices(const std::vector<std::wstring>& holders, bool& busy, bool& broken);
+
+    // What one controller holds inside the game's pad manager.
+    struct ControllerState {
+        uint64_t at = 0;            // address of the controller's entry
+        uint64_t pad = 0;           // its pad object, 0 when no pad is attached
+        uint32_t kinds = 0;         // device kinds its mapping mentions (1 = pad, 2 = keyboard)
+        uint64_t textAt = 0;        // where the characters of the mapping string are
+        uint64_t capacity = 0;      // characters that fit there
+        std::string mapping;
+    };
+    bool ReadController(uint64_t manager, int slot, ControllerState& c) const;
+    bool ActionNames();
+    std::string PadMapping(const HidRule rule[24]) const;
+    struct LightPlan;
+    bool PlanLight(const SettingsData& mem, const SettingsData& file, const SettingsData& want, const std::vector<PadDevice>& attached,
+                   const std::vector<GameDevice>& game, LightPlan& plan);
+    int ApplyLight(const SettingsData& want, const LightPlan& plan);
+    void ReadBound(bool bound[8]) const;
+
+    HANDLE process_ = nullptr;
+    DWORD pid_ = 0;
+    uint64_t base_ = 0;
+    bool writable_ = false;
+    bool buildOk_ = false;
+    bool namesFail_ = false;    // this game's device map could not be read: no pad of it gets a private GUID
+    std::vector<std::vector<std::string>> names_;   // per button slot: the action names the game puts into a mapping
+};
