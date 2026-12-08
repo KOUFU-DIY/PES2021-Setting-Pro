@@ -1167,7 +1167,7 @@ LiveGame::ApplyResult LiveGame::Apply(const SettingsData& file, ApplyMode mode, 
     // its pads are held back until the game has the pads (see Translate).
     bool assigned = false;
     for (int n = 1; n <= 8; n++) assigned = assigned || !GuidIsNull(file.hid[n].guid);
-    int reset = ResetBindings(want, assigned);
+    int reset = ResetBindings(want, assigned || keepEmpty_);
     if (reset < 0) {
         r.note = L"写入游戏内存失败：" + WinErr(GetLastError());
         return r;

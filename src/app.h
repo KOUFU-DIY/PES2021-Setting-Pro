@@ -6,7 +6,7 @@
 struct GuiOptions {
     std::wstring settingsPath;
     bool customPath = false;    // not the game's own settings.dat: never touch a running game
-    bool startJoin = false;     // open the "press a button to take a seat" window right away
+    bool startJoin = false;     // start a round of "press to take a seat" right away (all controllers are emptied)
 };
 int RunGui(HINSTANCE inst, const GuiOptions& opt);
 

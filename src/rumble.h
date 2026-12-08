@@ -18,6 +18,19 @@ bool XusbVibrate(HANDLE h, uint8_t left, uint8_t right);
 // What the driver gets for a strength of 0..1: the same byte XInput would send for it.
 uint8_t XusbStrength(float value);
 
+// What an Xbox-type pad reports, read from its driver the way XInput does. Unlike the pad's HID side, which is
+// what DirectInput reads and which Xbox One type pads show only to the program whose window is in front, this is
+// there for every program at all times.
+struct XusbState {
+    // XInput's bits: 0x0001 up, 0x0002 down, 0x0004 left, 0x0008 right, 0x0010 start, 0x0020 back, 0x0040 and
+    // 0x0080 the sticks pressed, 0x0100 LB, 0x0200 RB, 0x0400 guide, 0x1000 A, 0x2000 B, 0x4000 X, 0x8000 Y
+    uint16_t buttons = 0;
+    uint8_t leftTrigger = 0, rightTrigger = 0;                  // 0..255
+    int16_t leftX = 0, leftY = 0, rightX = 0, rightY = 0;       // -32768..32767, right and up are positive
+};
+// False when the driver does not answer, or says that no pad is there.
+bool XusbRead(HANDLE h, XusbState& st);
+
 // True for the interface of an Xbox One type pad (Xbox One, Series, Elite; on a cable, the wireless adapter or
 // Bluetooth): those take the four-motor command. An Xbox 360 type pad, and the virtual pads modelled on it, has
 // two motors and takes only the command above.

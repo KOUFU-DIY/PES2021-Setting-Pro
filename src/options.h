@@ -1,0 +1,79 @@
+// The two windows beside the main one: "game settings" (display, keyboard, audio, online - what the other pages
+// of the official Settings.exe do) and "buttons of a pad". The main window stays about pads; these are opened
+// from it and block it while they are open.
+#pragma once
+#include "devices.h"
+#include <functional>
+
+// ---------------------------------------------------------------- button tables
+// (plain functions, so that they can be checked without a window)
+
+// The 24 button slots of settings.dat in the order they are shown, two columns of twelve, and their names.
+extern const int kSlotOrder[24];
+const wchar_t* SlotName(int slot);
+
+// What a rule stands for, in words: "按钮 4", "Z 轴 +", "苦力帽 ↑", the name of a key, "未设置".
+// hasAxis: the axes of the pad the rule belongs to (PadDevice::hasAxis); null when they are not known.
+std::wstring RuleText(HidRule rule, const bool* hasAxis);
+// The key of a WM_KEYDOWN the way the game stores it (a DirectInput key code); 0 when the key has none.
+uint8_t KeyCodeFromMessage(WPARAM key, LPARAM info);
+std::wstring KeyName(uint8_t code);
+// False for the keys the official program refuses as well: Esc, Enter, Space, the Windows keys and the keys that
+// switch something (Caps Lock, Num Lock, Scroll Lock, the Japanese input keys).
+bool KeyAssignable(uint8_t code);
+// The control that was pressed between two readings of a pad: a button that went down, the hat pushed into a
+// direction, an axis that is far out to a side where it was not before. False when there is none.
+bool PressedControl(const PadState& before, const PadState& now, const bool hasAxis[8], HidRule& rule);
+// Puts a rule into a slot. Another slot that had the same rule loses it, as in the official program.
+void AssignRule(HidRule rules[24], int slot, HidRule rule);
+// True when the control a rule stands for is held down in this reading of the pad: its button, the direction of
+// its hat, its axis far out to its side. Never for a key or for "not assigned".
+bool RuleHeld(HidRule rule, const PadState& state, const bool hasAxis[8]);
+
+// ---------------------------------------------------------------- display and network
+
+struct ScreenSize {
+    uint32_t w, h;
+};
+// The sizes on offer, as the official program picks them: its own list and the modes of the primary display,
+// from 1280x720 up to what the display shows now. Full screen only takes the display's modes.
+std::vector<ScreenSize> ScreenSizes(bool fullScreen);
+// "1920 × 1080（16:9）"
+std::wstring ScreenSizeText(ScreenSize size);
+// The size of the list to use in place of one that is not on it: none larger, of the same shape when there is
+// one, and of those the largest. The smallest of the list when nothing fits. The list must not be empty.
+ScreenSize NearestSize(const std::vector<ScreenSize>& list, ScreenSize size);
+// True when a display is running in HDR right now. The option is only offered then.
+bool HdrDisplayPresent();
+// The official program takes 1025..65535.
+bool UdpPortValid(uint32_t port);
+
+// ---------------------------------------------------------------- the windows
+
+// What the windows need from the main window.
+struct OptionsHost {
+    HINSTANCE inst = nullptr;
+    HWND owner = nullptr;
+    bool dark = false;
+    std::wstring fontFamily;
+    PadInput* input = nullptr;
+    // Where a change gets beyond the file, which is only said in the windows:
+    bool gameFile = true;       // the file is the game's own (not one that was named on the command line)
+    bool applyOnClose = false;  // button tables go to a running game when the window closes (else: with "apply")
+    // The settings as they are now. Asked for every time, because the main window keeps working (a pad that is
+    // plugged in gets its seat) while one of these windows is open.
+    std::function<const SettingsData&()> current;
+    // Applies a change to them and writes the file at once. False when the file could not be written.
+    std::function<bool(const std::function<void(SettingsData&)>&)> edit;
+};
+
+struct OptionsResult {
+    bool changed = false;       // something was changed (and written)
+    bool buttons = false;       // ... and a button table was among it: a running game has to be told
+};
+
+// Both return when the window was closed.
+OptionsResult RunGameSettings(const OptionsHost& host);
+// padPath: device path of the pad, which is what stays the same while it is connected; the window looks up the
+// controller it sits on every time. padName: what the main window calls it.
+OptionsResult RunPadButtons(const OptionsHost& host, const std::wstring& padPath, const std::wstring& padName);

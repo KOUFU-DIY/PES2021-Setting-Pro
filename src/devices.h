@@ -13,6 +13,7 @@ struct PadDevice {
     std::wstring path;          // HID interface path, may be empty
     std::wstring port;          // what the pad is plugged into (see PortOf), empty when unknown
     std::wstring axisNames;     // axes the device really has, e.g. "X Y Z Rx Ry"
+    bool hasAxis[8] = {};       // the same, in the order the game numbers a pad's axes: X Y Rx Ry slider1 slider2 Z Rz
     uint16_t vid = 0, pid = 0;
     uint32_t devType = 0;       // DIDEVICEINSTANCE.dwDevType
     uint32_t capsFlags = 0;     // DIDEVCAPS.dwFlags
@@ -23,6 +24,13 @@ struct PadDevice {
     bool ignored = false;       // on the ignore list (e.g. the old tool's virtual pads)
     bool active = false;        // some control is away from rest right now
     unsigned presses = 0;       // counts idle -> active transitions
+};
+
+// What a pad's controls are doing at one moment: what is needed to tell which control somebody just pressed.
+struct PadState {
+    long axis[8] = {};          // 0..65535, in the order of PadDevice::hasAxis
+    bool button[128] = {};
+    int hat = -1;               // the first hat: 0 up, 1 right, 2 down, 3 left; -1 when centred or in between
 };
 
 // "\\?\hid#vid_045e&pid_0b12&ig_00#8&24063626&0&0000#{...}" -> "HID\VID_045E&PID_0B12&IG_00\8&24063626&0&0000"
@@ -47,6 +55,11 @@ struct Config {
     enum Look { Auto, Light, Dark };
     Look theme = Auto;          // Auto follows Windows; only settable in the file ("Theme=auto|light|dark")
     bool checkRelease = true;   // look on GitHub for a newer release by itself; only settable in the file ("CheckUpdate=0|1")
+    // Holding LT and "select" on any pad makes the game take its pads in again, or starts a round of "press to
+    // take a seat" (see gui.cpp). Only settable in the file ("HoldRefresh=0|1", "HoldRefreshSeconds=" 2..30); the
+    // program never writes them, so that a default which changes reaches everybody who did not choose a value.
+    bool holdRefresh = true;
+    int holdSeconds = 3;
     std::wstring newerSeen;     // the newer release the last check found, "" when there was none ("[Update] Latest=")
     std::vector<std::pair<uint16_t, uint16_t>> ignore;  // vid, pid (0xFFFF = any pid)
 
@@ -63,18 +76,28 @@ public:
     void Shutdown();
     // Re-enumerates attached game controllers, keeping the ones that are still there open.
     void Refresh(const Config& cfg);
-    // Reads every open device and updates active / presses.
+    // Reads every open device and updates active / presses. Xbox-type pads are read from their driver, which
+    // also answers while another program's window is in front; DirectInput shows Xbox One type pads only to the
+    // program in front.
     void Poll();
     const std::vector<PadDevice>& Devices() const { return devices_; }
     const PadDevice* Find(const GUID& instance) const;
+    // Reads one pad now, through DirectInput: exactly what the game will see. It takes this program's window to
+    // be in front. False when the pad is not there or cannot be read.
+    bool Read(const GUID& instance, PadState& st);
+    // What the last Poll read from a pad. False when it is not there or could not be read then.
+    bool Last(const GUID& instance, PadState& st) const;
 
 private:
     struct Handle {
         IDirectInputDevice8W* dev = nullptr;
+        HANDLE xusb = INVALID_HANDLE_VALUE;     // an Xbox-type pad: its driver interface, to read it (see Poll)
         bool formatSet = false;     // the joystick data format is set
         bool ready = false;         // and the cooperative level too: the device can be read
         bool hasBase = false;
         long base[8] = {};          // axis rest positions
+        bool hasLast = false;       // the last Poll could read the pad
+        PadState last;              // ... and this is what it read
         ULONGLONG edgeTick = 0;     // when the pad last went from idle to active
         ULONGLONG loggedTick = 0;   // when such a change was last written to the log
         unsigned unlogged = 0;      // changes since then that were not written

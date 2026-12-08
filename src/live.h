@@ -58,6 +58,10 @@ public:
     ApplyResult Apply(const SettingsData& file, ApplyMode mode, const std::vector<PadDevice>& attached);
     // True when the game holds the table and has every connected pad of it on its controller.
     bool InSync(const SettingsData& file, const std::vector<PadDevice>& attached);
+    // A table without any pad normally makes the game hand out its devices in order, as after a start with
+    // nothing assigned. While pads wait to take a seat (see "press to take a seat" in gui.cpp) it means what it
+    // says: no controller has a pad.
+    void KeepEmptySeats(bool on) { keepEmpty_ = on; }
 
     // A game controller as the game itself holds it.
     struct GameDevice {
@@ -131,5 +135,6 @@ private:
     bool writable_ = false;
     bool buildOk_ = false;
     bool namesFail_ = false;    // this game's device map could not be read: no pad of it gets a private GUID
+    bool keepEmpty_ = false;    // see KeepEmptySeats
     std::vector<std::vector<std::string>> names_;   // per button slot: the action names the game puts into a mapping
 };

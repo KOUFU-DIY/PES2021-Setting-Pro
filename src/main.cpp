@@ -54,11 +54,10 @@ const wchar_t kHelp[] =
     L"  (无命令)    打开窗口\r\n"
     L"  update      更新所有手柄：已连接的手柄按插入先后依次入座（--kbd：1 号控制器留空）\r\n"
     L"  add         新手柄补位：已入座的不动，新手柄进空位\r\n"
-    L"  join        打开「按键入座」：每人按一下手柄，按先后顺序入座\r\n"
+    L"  join        打开窗口并开始一轮「按键入座」：座位全部清空，每人按一下手柄，按先后顺序入座\r\n"
     L"  apply       把 settings.dat 的手柄表应用到运行中的游戏；已经一致时让游戏重新匹配所有手柄（--full：总是这样做）\r\n"
     L"  clear       清空控制器 1~8\r\n"
     L"  restore     用 settings.dat.bak 还原\r\n"
-    L"  xinput on|off   切换 XInput 模式（重启游戏后生效）\r\n"
     L"  list        列出手柄和当前分配\r\n"
     L"  status      显示设置文件和游戏状态（--deep 输出更多诊断信息）\r\n"
     L"  diag        把完整的诊断快照写进日志，并把日志导出到桌面\r\n"
@@ -72,7 +71,7 @@ const wchar_t kHelp[] =
     L"  --full          apply：让游戏把所有手柄重新接入一次（会重置阵营选择、打断比赛）\r\n"
     L"  --light         apply：只做不影响其他手柄的更新，做不到就不动游戏\r\n"
     L"  --dry-run       只显示将要写入的结果，不写文件\r\n"
-    L"  --no-gui        update 放不下所有手柄时直接报错，不弹出「按键入座」\r\n"
+    L"  --no-gui        update 放不下所有手柄时直接报错，不打开窗口做「按键入座」\r\n"
     L"  --settings <文件>   操作指定的 settings.dat（不会触碰游戏）\r\n";
 
 struct Cli {
@@ -324,54 +323,42 @@ int RunCli(HINSTANCE inst, const Cli& cli)
     }
 
     SettingsData next = cur;
-    std::wstring summary;
-    bool keepVacant = true;     // only a fresh layout forgets where disconnected pads sat
-    if (cli.command == L"xinput") {
-        if (cli.argument == L"on") next.flags |= F_XINPUT;
-        else if (cli.argument == L"off") next.flags &= ~(uint32_t)F_XINPUT;
-        else {
-            Out(L"用法: xinput on|off");
-            return 1;
-        }
-        summary = Fmt(L"已切换为 %s 模式，重启游戏后生效。", (next.flags & F_XINPUT) ? L"XInput" : L"DirectInput");
+    AssignRequest rq;
+    rq.seats = &seats;
+    rq.from = (cli.kbd || cfg.keyboardFirst) ? 2 : 1;
+    if (cli.command == L"update") {
+        rq.op = AssignRequest::Update;
+    } else if (cli.command == L"add") {
+        rq.op = AssignRequest::Add;
+    } else if (cli.command == L"clear") {
+        rq.op = AssignRequest::Clear;
     } else {
-        AssignRequest rq;
-        rq.seats = &seats;
-        rq.from = (cli.kbd || cfg.keyboardFirst) ? 2 : 1;
-        if (cli.command == L"update") {
-            rq.op = AssignRequest::Update;
-        } else if (cli.command == L"add") {
-            rq.op = AssignRequest::Add;
-        } else if (cli.command == L"clear") {
-            rq.op = AssignRequest::Clear;
-        } else {
-            Out(L"未知命令: " + cli.command);
-            Out(kHelp);
-            return 1;
-        }
-        AssignResult r = BuildAssignment(cur, attached, roster, cfg, rq, next);
-        if (!r.ok) {
-            Out(r.message);
-            if (r.leftOut && !cli.noGui && !cli.dryRun) {
-                // More pads than seats: let the players pick by pressing a button.
-                cfg.keyboardFirst = rq.from == 2;
-                cfg.Save();
-                roster.Save();
-                input.Shutdown();
-                GuiOptions opt;
-                opt.settingsPath = cli.path;
-                opt.customPath = cli.customPath;
-                opt.startJoin = true;
-                return RunGui(inst, opt);
-            }
-            return 2;
-        }
-        summary = r.message;
-        keepVacant = rq.op == AssignRequest::Add;
-        if (cli.kbd && !cfg.keyboardFirst) {
-            cfg.keyboardFirst = true;       // the window shows the same choice
+        Out(L"未知命令: " + cli.command);
+        Out(kHelp);
+        return 1;
+    }
+    AssignResult r = BuildAssignment(cur, attached, roster, cfg, rq, next);
+    if (!r.ok) {
+        Out(r.message);
+        if (r.leftOut && !cli.noGui && !cli.dryRun) {
+            // More pads than seats: let the players pick by pressing a button.
+            cfg.keyboardFirst = rq.from == 2;
             cfg.Save();
+            roster.Save();
+            input.Shutdown();
+            GuiOptions opt;
+            opt.settingsPath = cli.path;
+            opt.customPath = cli.customPath;
+            opt.startJoin = true;
+            return RunGui(inst, opt);
         }
+        return 2;
+    }
+    const std::wstring summary = r.message;
+    const bool keepVacant = rq.op == AssignRequest::Add;       // only a fresh layout forgets where disconnected pads sat
+    if (cli.kbd && !cfg.keyboardFirst) {
+        cfg.keyboardFirst = true;       // the window shows the same choice
+        cfg.Save();
     }
 
     if (cli.dryRun) {

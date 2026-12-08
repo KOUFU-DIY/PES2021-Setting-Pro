@@ -17,7 +17,9 @@ void InitDefaultSettings(SettingsData& s)
     memset(&s, 0, sizeof s);
     s.magic = kSettingsMagic;
     s.version = kSettingsVersion;
-    s.flags = 0x476;
+    // The game's own defaults without "use XInput" (0x010): this tool seats the pads by their DirectInput GUIDs,
+    // which the game does not look at in XInput mode.
+    s.flags = 0x476 & ~(uint32_t)F_XINPUT;
     s.width = 1920;
     s.height = 1080;
     s.legacy14 = 2;

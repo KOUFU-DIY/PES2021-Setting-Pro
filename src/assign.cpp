@@ -24,9 +24,11 @@ bool SamePath(const std::wstring& a, const std::wstring& b)
     return !a.empty() && _wcsicmp(a.c_str(), b.c_str()) == 0;
 }
 
-// The mapping a pad should get: what it has now, else what it had before, else the official default for its name.
-// Returns where the mapping came from, for the log.
-const wchar_t* ChooseRules(const GUID& g, const std::wstring& productName, const SettingsData& cur, const Roster& roster, HidRule out[24])
+// The mapping a pad should get: what it has now; else what it had on the controller that is on record for this
+// very pad (seat: that controller, 0 when there is none); else what was last kept under its GUID; else the
+// official default for its name. Returns where the mapping came from, for the log.
+const wchar_t* ChooseRules(const GUID& g, const std::wstring& productName, const SettingsData& cur, const Roster& roster, const Seats* seats,
+                           int seat, HidRule out[24])
 {
     for (int n = 1; n <= 8; n++) {
         if (GuidEq(cur.hid[n].guid, g) && !RulesBlank(cur.hid[n].rule)) {
@@ -34,6 +36,7 @@ const wchar_t* ChooseRules(const GUID& g, const std::wstring& productName, const
             return L"设置文件里已有";
         }
     }
+    if (seats && seat && seats->RulesOf(seat, out)) return L"这只手柄上次入座时的";
     const KnownPad* k = roster.Find(g);
     if (k && k->hasRules) {
         memcpy(out, k->rules, sizeof k->rules);
@@ -75,6 +78,8 @@ void Seats::Load()
         seat_[n].path = buf;
         GetPrivateProfileStringW(L"Port", key.c_str(), L"", buf, _countof(buf), file.c_str());
         seat_[n].port = buf;
+        GetPrivateProfileStringW(L"Rules", key.c_str(), L"", buf, _countof(buf), file.c_str());
+        seat_[n].hasRules = RulesFromHex(buf, seat_[n].rules) && !RulesBlank(seat_[n].rules);
     }
 }
 
@@ -86,6 +91,7 @@ void Seats::Save() const
         WritePrivateProfileStringW(L"Guid", key.c_str(), GuidIsNull(seat_[n].guid) ? nullptr : GuidStr(seat_[n].guid).c_str(), file.c_str());
         WritePrivateProfileStringW(L"Path", key.c_str(), seat_[n].path.empty() ? nullptr : seat_[n].path.c_str(), file.c_str());
         WritePrivateProfileStringW(L"Port", key.c_str(), seat_[n].port.empty() ? nullptr : seat_[n].port.c_str(), file.c_str());
+        WritePrivateProfileStringW(L"Rules", key.c_str(), seat_[n].hasRules ? RulesToHex(seat_[n].rules).c_str() : nullptr, file.c_str());
     }
 }
 
@@ -99,6 +105,7 @@ void Seats::Remember(const SettingsData& s, const std::vector<PadDevice>& attach
             if (!keepVacant) {
                 seat_[n].path.clear();
                 seat_[n].port.clear();
+                seat_[n].hasRules = false;
             }
             continue;
         }
@@ -106,9 +113,13 @@ void Seats::Remember(const SettingsData& s, const std::vector<PadDevice>& attach
             if (!d->path.empty()) {
                 seat_[n].path = d->path;
                 seat_[n].port = d->port;
+                // The buttons it has here go on record with it: they are what it gets when it comes back.
+                memcpy(seat_[n].rules, s.hid[n].rule, sizeof seat_[n].rules);
+                seat_[n].hasRules = !RulesBlank(seat_[n].rules);
             } else if (!GuidEq(seat_[n].guid, g)) {
                 seat_[n].path.clear();
                 seat_[n].port.clear();
+                seat_[n].hasRules = false;
             }
             // (A pad without a path was just being unplugged when the list was made. If it is the pad on record,
             // the record stays: it is what brings the pad back to this controller.)
@@ -118,8 +129,16 @@ void Seats::Remember(const SettingsData& s, const std::vector<PadDevice>& attach
             seat_[n].guid = g;
             seat_[n].path.clear();
             seat_[n].port.clear();
+            seat_[n].hasRules = false;
         }
     }
+}
+
+bool Seats::RulesOf(int n, HidRule out[24]) const
+{
+    if (n < 1 || n > 8 || !seat_[n].hasRules) return false;
+    memcpy(out, seat_[n].rules, sizeof seat_[n].rules);
+    return true;
 }
 
 int Seats::PreferredSlot(const std::wstring& path) const
@@ -151,7 +170,7 @@ int Seats::ReturnSlot(const PadDevice& pad, const std::vector<PadDevice>& attach
     return 0;
 }
 
-bool Seats::Reconcile(SettingsData& s, const std::vector<PadDevice>& attached) const
+bool Seats::Reconcile(SettingsData& s, const std::vector<PadDevice>& attached, const std::vector<std::wstring>* waiting) const
 {
     bool changed = false;
     bool anchored[9] = {};      // the controller's recorded pad is connected (found by its path)
@@ -212,6 +231,23 @@ bool Seats::Reconcile(SettingsData& s, const std::vector<PadDevice>& attached) c
         DefaultPadRules(L"", s.hid[n].rule);
         changed = true;
     }
+    // A controller whose own pad is not there, while a pad that waits for a seat carries its GUID: without this,
+    // the waiting pad would count as sitting there. The controller is emptied; its record stays, so its own pad
+    // finds it again.
+    for (int n = 1; waiting && n <= 8; n++) {
+        if (anchored[n] || GuidIsNull(s.hid[n].guid)) continue;
+        for (const PadDevice& d : attached) {
+            if (!GuidEq(d.instance, s.hid[n].guid)) continue;
+            bool waits = false;
+            for (const std::wstring& path : *waiting) waits = waits || SamePath(path, d.path);
+            if (!waits) continue;
+            detail += Fmt(L"控制器%d: 原来的手柄不在了，它的编号 %s 现在在一只等着入座的手柄上，已清空\r\n", n, GuidStr(s.hid[n].guid).c_str());
+            s.hid[n].guid = GUID();
+            DefaultPadRules(L"", s.hid[n].rule);
+            changed = true;
+            break;
+        }
+    }
     if (changed) LogText(L"同型号手柄的 GUID 变了，或者有手柄回到了原来的端口，座位跟随设备调整:", detail);
     return changed;
 }
@@ -253,6 +289,11 @@ PadLabel DescribePad(const GUID& instance, const std::vector<PadDevice>& attache
 
 // ---------------------------------------------------------------- assignment
 
+void RulesFor(const PadDevice& pad, const SettingsData& cur, const Roster& roster, const Seats* seats, HidRule out[24])
+{
+    ChooseRules(pad.instance, pad.name, cur, roster, seats, seats ? seats->PreferredSlot(pad.path) : 0, out);
+}
+
 AssignResult BuildAssignment(const SettingsData& cur, const std::vector<PadDevice>& attached, const Roster& roster,
                              const Config& cfg, const AssignRequest& rq, SettingsData& out)
 {
@@ -291,13 +332,66 @@ AssignResult BuildAssignment(const SettingsData& cur, const std::vector<PadDevic
         }
         if ((int)list.size() > capacity) list.resize(capacity);
         for (size_t i = 0; i < list.size(); i++) slot[from + (int)i] = list[i];
-    } else if (rq.op == AssignRequest::Add) {
+    } else if (rq.op == AssignRequest::Add || rq.op == AssignRequest::Settle || rq.op == AssignRequest::Grab) {
         // Everybody stays, connected or not; only the new pads look for a controller.
         for (int n = 1; n <= 8; n++) slot[n] = cur.hid[n].guid;
+        if (rq.op == AssignRequest::Settle) {
+            // The first controller is put right. A pad that moves takes its buttons along: they are found by its GUID.
+            auto present = [&](int n) { return !GuidIsNull(slot[n]) && FindAttached(attached, slot[n]); };
+            const GUID asked = !rq.order.empty() && FindAttached(attached, rq.order[0]) ? rq.order[0] : GUID();
+            if (from == 1 && !present(1) && !GuidIsNull(asked)) {
+                // Nobody sits on controller 1: the pad that asked does from now on. What was held there for a pad
+                // that is not connected goes to where the pad came from, or to a free controller.
+                int was = 0, spare = 0;      // where the pad sits now; the lowest empty controller
+                for (int n = 8; n >= 2; n--) {
+                    if (GuidEq(slot[n], asked)) was = n;
+                    if (GuidIsNull(slot[n])) spare = n;
+                }
+                const GUID held = slot[1];
+                if (was) slot[was] = held;
+                else if (spare) slot[spare] = held;
+                slot[1] = asked;
+                r.moved = 1;
+                r.movedPad = asked;
+            } else if (from == 2 && present(1)) {
+                // Controller 1 is left to the keyboard: its pad goes to the lowest free controller, or else takes
+                // the lowest one that is held for a pad which is not connected.
+                int to = 0;
+                for (int n = 2; n <= 8 && !to; n++)
+                    if (GuidIsNull(slot[n])) to = n;
+                for (int n = 2; n <= 8 && !to; n++)
+                    if (!present(n)) to = n;
+                if (to) {
+                    r.moved = to;
+                    r.movedPad = slot[1];
+                    slot[to] = slot[1];
+                    slot[1] = GUID();
+                }
+            }
+        }
+        if (rq.op == AssignRequest::Grab && !rq.order.empty() && FindAttached(attached, rq.order[0]) && !GuidEq(slot[1], rq.order[0])) {
+            // The pad that asked takes controller 1. What was there changes places with it; when the pad came from
+            // nowhere, a pad that sat there looks for a controller like any pad without one (below), and a
+            // controller that was only held for a pad which is not connected goes to a free one or is given up.
+            const GUID asked = rq.order[0], holder = slot[1];
+            int was = 0, spare = 0;
+            for (int n = 8; n >= 2; n--) {
+                if (GuidEq(slot[n], asked)) was = n;
+                if (GuidIsNull(slot[n])) spare = n;
+            }
+            slot[1] = asked;
+            if (was) slot[was] = holder;
+            else if (spare && !GuidIsNull(holder) && !FindAttached(attached, holder)) slot[spare] = holder;
+            if (FindAttached(attached, holder)) r.displaced = holder;
+            r.moved = 1;
+            r.movedPad = asked;
+        }
         const std::vector<const PadDevice*> pads = ByArrival(attached);
         // First the pads that have a controller to return to, so that no other new pad takes it.
+        // Pads that wait for their player to press something are left where they are: nowhere.
+        auto waits = [&](const PadDevice* d) { return Contains(rq.waiting, d->instance); };
         for (const PadDevice* d : pads) {
-            if (seated(d->instance) || !rq.seats) continue;
+            if (seated(d->instance) || !rq.seats || waits(d)) continue;
             // 1. the controller this very pad had before, if it is still free
             const int had = rq.seats->PreferredSlot(d->path);
             if (had >= from && GuidIsNull(slot[had])) {
@@ -313,7 +407,7 @@ AssignResult BuildAssignment(const SettingsData& cur, const std::vector<PadDevic
             }
         }
         for (const PadDevice* d : pads) {
-            if (seated(d->instance)) continue;
+            if (seated(d->instance) || waits(d)) continue;
             // 3. the lowest free controller - one that no absent pad is remembered for, as long as there is one
             int n = 0;
             for (int k = from; k <= 8 && !n; k++)
@@ -349,14 +443,26 @@ AssignResult BuildAssignment(const SettingsData& cur, const std::vector<PadDevic
             memcpy(rules, cur.hid[n].rule, sizeof rules);
             source = L"这个位置原来的";
         } else {
-            source = ChooseRules(slot[n], product, cur, roster, rules);
+            // The controller on record for this very pad: where it sat last (found by its device path), or the
+            // one it just returned to by its port.
+            int seat = d && rq.seats ? rq.seats->PreferredSlot(d->path) : 0;
+            if (!seat && returned[n]) seat = n;
+            source = ChooseRules(slot[n], product, cur, roster, rq.seats, seat, rules);
+            // A pad that is not in the settings now brings the buttons it had when it was taken off its controller.
+            bool inFile = false;
+            for (int k = 1; k <= 8; k++) inFile = inFile || (GuidEq(cur.hid[k].guid, slot[n]) && !RulesBlank(cur.hid[k].rule));
+            for (const AssignRequest::Carried& c : rq.carried) {
+                if (inFile || !d || !SamePath(c.path, d->path) || RulesBlank(c.rules)) continue;
+                memcpy(rules, c.rules, sizeof rules);
+                source = L"离座时带着的";
+            }
         }
         b.guid = slot[n];
         memcpy(b.rule, rules, sizeof rules);
         detail += Fmt(L"控制器%d <- %s %s [%s%s] 映射=%s %s\r\n", n, GuidStr(slot[n]).c_str(), product.c_str(), d ? L"已连接" : L"未连接",
             returned[n] ? L"，同一个端口回来的手柄" : L"", source, RulesToHex(rules).c_str());
     }
-    static const wchar_t* kOpName[] = { L"更新所有手柄", L"新手柄补位", L"按键入座", L"清空" };
+    static const wchar_t* kOpName[] = { L"更新所有手柄", L"新手柄补位", L"按键入座", L"清空", L"原位重置", L"抢占 1 号" };
     LogText(Fmt(L"分配: 操作=%s 起始位=%d 已连接手柄=%d 个", kOpName[rq.op], from, (int)attached.size()), detail.empty() ? L"(8 个位置全空)" : detail);
 
     r.ok = true;

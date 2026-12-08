@@ -1,4 +1,5 @@
 #include "devices.h"
+#include "rumble.h"
 #include "log.h"
 #include "mapping.h"
 #define DIRECTINPUT_VERSION 0x0800
@@ -119,6 +120,9 @@ void Config::Load()
     const std::wstring look = IniGet(path, L"Options", L"Theme", L"auto");
     theme = _wcsicmp(look.c_str(), L"dark") == 0 ? Dark : _wcsicmp(look.c_str(), L"light") == 0 ? Light : Auto;
     checkRelease = GetPrivateProfileIntW(L"Options", L"CheckUpdate", 1, path.c_str()) != 0;
+    holdRefresh = GetPrivateProfileIntW(L"Options", L"HoldRefresh", 1, path.c_str()) != 0;
+    holdSeconds = (int)GetPrivateProfileIntW(L"Options", L"HoldRefreshSeconds", 3, path.c_str());
+    holdSeconds = std::min(std::max(holdSeconds, 2), 30);
     newerSeen = IniGet(path, L"Update", L"Latest");
 
     // "vid:pid" pairs in hex separated by blanks or commas; "*" matches any pid.
@@ -198,6 +202,7 @@ void PadInput::Release(Handle& h)
         h.dev->Unacquire();
         h.dev->Release();
     }
+    if (h.xusb != INVALID_HANDLE_VALUE) CloseHandle(h.xusb);
     h = Handle();
 }
 
@@ -257,6 +262,7 @@ void PadInput::Refresh(const Config& cfg)
             const ULONGLONG asking = GetTickCount64();
             d.arrival = ArrivalTime(d.path);
             d.port = PortOf(d.path);
+            h.xusb = XusbOpen(XusbInterfaceOf(d.path));
             systemMs += GetTickCount64() - asking;
 
             DIPROPDWORD id = {};
@@ -277,9 +283,10 @@ void PadInput::Refresh(const Config& cfg)
             h.formatSet = SUCCEEDED(h.dev->SetDataFormat(&c_dfDIJoystick2));
             if (h.formatSet) {
                 // Which axes exist decides the axis numbers in the game's mapping (X Y Rx Ry Slider0 Slider1 Z Rz).
-                static const struct { DWORD offset; const wchar_t* name; } kAxes[] = {
-                    { DIJOFS_X, L"X" }, { DIJOFS_Y, L"Y" }, { DIJOFS_Z, L"Z" }, { DIJOFS_RX, L"Rx" },
-                    { DIJOFS_RY, L"Ry" }, { DIJOFS_RZ, L"Rz" }, { DIJOFS_SLIDER(0), L"S0" }, { DIJOFS_SLIDER(1), L"S1" },
+                // `place` is the axis' position in that order.
+                static const struct { DWORD offset; const wchar_t* name; int place; } kAxes[] = {
+                    { DIJOFS_X, L"X", 0 }, { DIJOFS_Y, L"Y", 1 }, { DIJOFS_Z, L"Z", 6 }, { DIJOFS_RX, L"Rx", 2 },
+                    { DIJOFS_RY, L"Ry", 3 }, { DIJOFS_RZ, L"Rz", 7 }, { DIJOFS_SLIDER(0), L"S0", 4 }, { DIJOFS_SLIDER(1), L"S1", 5 },
                 };
                 for (const auto& a : kAxes) {
                     DIDEVICEOBJECTINSTANCEW obj = {};
@@ -287,19 +294,26 @@ void PadInput::Refresh(const Config& cfg)
                     if (SUCCEEDED(h.dev->GetObjectInfo(&obj, a.offset, DIPH_BYOFFSET))) {
                         if (!d.axisNames.empty()) d.axisNames += L" ";
                         d.axisNames += a.name;
+                        d.hasAxis[a.place] = true;
                     }
                 }
             }
         }
 
-        // Keep the input state of a pad that is still the same device under the same GUID.
-        const PadDevice* old = nullptr;
-        for (const PadDevice& o : devices_)
+        // Keep the input state of a pad that is still the same device. That is told by its path: pads of one
+        // model swap GUIDs when one of them comes or goes.
+        const PadDevice* old = nullptr;     // what this GUID stood for
+        const PadDevice* same = nullptr;    // this device before
+        for (const PadDevice& o : devices_) {
             if (GuidEq(o.instance, d.instance)) old = &o;
-        if (old && old->path == d.path) {
-            d.active = old->active;
-            d.presses = old->presses;
-        } else {
+            if (!d.path.empty() && _wcsicmp(o.path.c_str(), d.path.c_str()) == 0) same = &o;
+        }
+        if (!same && old && old->path == d.path) same = old;        // a device without a path
+        if (same) {
+            d.active = same->active;
+            d.presses = same->presses;
+        }
+        if (!(old && old->path == d.path)) {
             changed = true;
             if (old) Log(L"注意: GUID %s 现在指向另一台设备: %s -> %s", GuidStr(d.instance).c_str(), old->path.c_str(), d.path.c_str());
         }
@@ -334,6 +348,46 @@ void PadInput::Refresh(const Config& cfg)
     }
 }
 
+namespace {
+
+// What the driver of an Xbox-type pad reports, as DirectInput shows the same pad: buttons 0..9 are A B X Y LB RB
+// back start and the two sticks pressed; the sticks are the axes X Y and Rx Ry with "up" at the low end; the two
+// triggers share the Z axis, the left one pushing it up; the d-pad is the hat.
+PadState FromXusb(const XusbState& x)
+{
+    static const uint16_t kButton[10] = { 0x1000, 0x2000, 0x4000, 0x8000, 0x0100, 0x0200, 0x0020, 0x0010, 0x0040, 0x0080 };
+    PadState st;
+    for (int b = 0; b < 10; b++) st.button[b] = (x.buttons & kButton[b]) != 0;
+    st.axis[0] = x.leftX + 32768;
+    st.axis[1] = 32767 - x.leftY;
+    st.axis[2] = x.rightX + 32768;
+    st.axis[3] = 32767 - x.rightY;
+    st.axis[4] = st.axis[5] = st.axis[7] = 32767;
+    st.axis[6] = 32767 + ((long)x.leftTrigger - (long)x.rightTrigger) * 32767 / 255;
+    switch (x.buttons & 0x000F) {
+    case 0x1: st.hat = 0; break;
+    case 0x8: st.hat = 1; break;
+    case 0x2: st.hat = 2; break;
+    case 0x4: st.hat = 3; break;
+    }
+    return st;
+}
+
+// What DirectInput reports about a pad, in the form the rest of the program looks at.
+PadState ToState(const DIJOYSTATE2& raw, int povs)
+{
+    PadState st;
+    const long axis[8] = { raw.lX, raw.lY, raw.lRx, raw.lRy, raw.rglSlider[0], raw.rglSlider[1], raw.lZ, raw.lRz };
+    memcpy(st.axis, axis, sizeof axis);
+    for (int b = 0; b < 128; b++) st.button[b] = (raw.rgbButtons[b] & 0x80) != 0;
+    // A hat reports its direction in hundredths of a degree, clockwise from "up"; only the four straight ones count.
+    const DWORD pov = raw.rgdwPOV[0];
+    if (povs > 0 && LOWORD(pov) != 0xFFFF && pov % 9000 == 0) st.hat = (int)(pov / 9000) % 4;
+    return st;
+}
+
+} // namespace
+
 void PadInput::Poll()
 {
     if (!hwnd_) return;
@@ -343,7 +397,19 @@ void PadInput::Poll()
         PadDevice& d = devices_[i];
         bool active = false;
         std::wstring cause;
-        if (h.dev) {
+        XusbState x;
+        if (XusbRead(h.xusb, x)) {
+            // An Xbox-type pad, as its driver reports it.
+            h.hasLast = true;
+            h.last = FromXusb(x);
+            const int stick = 8000, trigger = 30;       // XInput's own dead zones, about
+            const bool pushed = x.leftX > stick || x.leftX < -stick || x.leftY > stick || x.leftY < -stick || x.rightX > stick ||
+                                x.rightX < -stick || x.rightY > stick || x.rightY < -stick;
+            const unsigned buttons = x.buttons & 0xF3FFu;       // not the guide button: it belongs to Windows
+            active = buttons || x.leftTrigger > trigger || x.rightTrigger > trigger || pushed;
+            if (active && !d.active)
+                cause = buttons ? Fmt(L"按键 0x%04X", buttons) : pushed ? L"摇杆" : Fmt(L"扳机 %u/%u", x.leftTrigger, x.rightTrigger);
+        } else if (h.dev) {
             if (!h.ready) h.ready = h.formatSet && SUCCEEDED(h.dev->SetCooperativeLevel(hwnd_, DISCL_BACKGROUND | DISCL_NONEXCLUSIVE));
             DIJOYSTATE2 st = {};
             HRESULT hr = E_FAIL;
@@ -355,6 +421,8 @@ void PadInput::Poll()
                     hr = h.dev->GetDeviceState(sizeof st, &st);
                 }
             }
+            h.hasLast = SUCCEEDED(hr);
+            if (h.hasLast) h.last = ToState(st, d.povs);
             if (SUCCEEDED(hr)) {
                 static const wchar_t* kAxisName[8] = { L"X", L"Y", L"Z", L"Rx", L"Ry", L"Rz", L"S0", L"S1" };
                 const long axis[8] = { st.lX, st.lY, st.lZ, st.lRx, st.lRy, st.lRz, st.rglSlider[0], st.rglSlider[1] };
@@ -411,6 +479,41 @@ const PadDevice* PadInput::Find(const GUID& instance) const
     for (const PadDevice& d : devices_)
         if (GuidEq(d.instance, instance)) return &d;
     return nullptr;
+}
+
+bool PadInput::Read(const GUID& instance, PadState& st)
+{
+    st = PadState();
+    if (!hwnd_) return false;
+    for (size_t i = 0; i < devices_.size(); i++) {
+        if (!GuidEq(devices_[i].instance, instance)) continue;
+        Handle& h = handles_[i];
+        if (!h.dev) return false;
+        if (!h.ready) h.ready = h.formatSet && SUCCEEDED(h.dev->SetCooperativeLevel(hwnd_, DISCL_BACKGROUND | DISCL_NONEXCLUSIVE));
+        if (!h.ready) return false;
+        DIJOYSTATE2 raw = {};
+        h.dev->Poll();
+        HRESULT hr = h.dev->GetDeviceState(sizeof raw, &raw);
+        if (FAILED(hr) && SUCCEEDED(h.dev->Acquire())) {
+            h.dev->Poll();
+            hr = h.dev->GetDeviceState(sizeof raw, &raw);
+        }
+        if (FAILED(hr)) return false;
+        st = ToState(raw, devices_[i].povs);
+        return true;
+    }
+    return false;
+}
+
+bool PadInput::Last(const GUID& instance, PadState& st) const
+{
+    for (size_t i = 0; i < devices_.size(); i++) {
+        if (!GuidEq(devices_[i].instance, instance)) continue;
+        if (!handles_[i].hasLast) return false;
+        st = handles_[i].last;
+        return true;
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------- Roster

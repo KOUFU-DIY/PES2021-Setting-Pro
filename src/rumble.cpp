@@ -10,6 +10,12 @@ namespace {
 const GUID kXusbClass = { 0xEC87F1E3, 0xC13B, 0x4100, { 0xB5, 0xF7, 0x8B, 0x84, 0xD5, 0x42, 0x60, 0xCB } };
 // "Set state": 5 bytes {device index, LED state, left motor, right motor, what to set (2 = the motors)}.
 const DWORD kIoctlSetState = 0x8000A010;
+// "Get state": 3 bytes {1, 1 (the version of the question), device index}. The answer is 29 bytes: its version,
+// a byte that is 1 while the pad is there, a counter of reports, and from byte 11 on the pad's controls as
+// XInput hands them out - buttons (2 bytes), the two triggers, the four stick axes (2 bytes each).
+// Found by asking the drivers of this PC (xinputhid for Xbox One type pads, ViGEmBus for virtual Xbox 360 pads)
+// while pressing one control after the other on a virtual pad; both answer in version 1.3.
+const DWORD kIoctlGetState = 0x8000E00C;
 
 const DWORD kPollMs = 4;            // how often the game's values are looked at
 const DWORD kRefreshMs = 500;       // how often it is checked who sits where
@@ -93,6 +99,23 @@ bool XusbVibrate(HANDLE h, uint8_t left, uint8_t right)
     uint8_t command[5] = { 0, 0, left, right, 2 };
     DWORD got = 0;
     return DeviceIoControl(h, kIoctlSetState, command, sizeof command, nullptr, 0, &got, nullptr) != 0;
+}
+
+bool XusbRead(HANDLE h, XusbState& st)
+{
+    if (h == INVALID_HANDLE_VALUE) return false;
+    uint8_t ask[3] = { 1, 1, 0 }, answer[29] = {};
+    DWORD got = 0;
+    if (!DeviceIoControl(h, kIoctlGetState, ask, sizeof ask, answer, sizeof answer, &got, nullptr) || got != sizeof answer || answer[2] != 1)
+        return false;
+    st.buttons = (uint16_t)(answer[11] | (answer[12] << 8));
+    st.leftTrigger = answer[13];
+    st.rightTrigger = answer[14];
+    memcpy(&st.leftX, answer + 15, 2);
+    memcpy(&st.leftY, answer + 17, 2);
+    memcpy(&st.rightX, answer + 19, 2);
+    memcpy(&st.rightY, answer + 21, 2);
+    return true;
 }
 
 uint8_t XusbStrength(float value)
