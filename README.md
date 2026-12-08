@@ -104,7 +104,7 @@ build.bat
 
 版本号只写在 `src\version.h` 一处，窗口标题、exe 的版本信息和"有没有新版本"的比较都从这里取。GitHub 上发布时标签用 `v` 加这个版本号（如 `v2.0.0`）。版本号从 2.0.0 起，接着同一个仓库里旧工具（PES 2021 Setting Pro，1.x）的编号往下排。
 
-发布新版本：改 `src\version.h` 里的版本号并提交，然后运行 `release.ps1 -NotesFile <更新说明.md>`（需要 GitHub CLI 并已登录；加 `-DryRun` 只看会做什么）。脚本会编译、核对 exe 的版本、打标签、推送，并创建 Release、附上 `PES2021SettingsPro.exe`。各人手里的工具下一次检查时就会提示这个版本。
+发布新版本：改 `src\version.h` 里的版本号并提交，然后运行 `release.ps1 -NotesFile <更新说明.md>`（需要 GitHub CLI 并已登录；加 `-DryRun` 只看会做什么）。脚本会编译、核对 exe 的版本、推送、打标签，并创建 Release、附上 `PES2021SettingsPro.exe`。连 GitHub 不稳时每一步会自己重试；还是失败就直接再运行一遍，做完的步骤会跳过。各人手里的工具下一次检查时就会提示这个版本。
 
 测试用的 VirtualPads 单独构建：`tools\VirtualPads\build.bat`（需要 .NET 9 SDK），输出 `dist\VirtualPads.exe`。
 
