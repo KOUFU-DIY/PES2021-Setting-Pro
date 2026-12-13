@@ -110,7 +110,6 @@ void Config::Load()
     std::wstring path = ConfigPath();
     keyboardFirst = GetPrivateProfileIntW(L"Options", L"KeyboardFirst", 0, path.c_str()) != 0;
     live = GetPrivateProfileIntW(L"Options", L"Live", 1, path.c_str()) != 0;
-    autoAdd = GetPrivateProfileIntW(L"Options", L"AutoAdd", 1, path.c_str()) != 0;
     // Earlier versions wrote 0 or 1 here.
     const std::wstring shake = IniGet(path, L"Options", L"Rumble", L"normal");
     vibration = (_wcsicmp(shake.c_str(), L"off") == 0 || shake == L"0") ? VibrationOff
@@ -121,9 +120,13 @@ void Config::Load()
     theme = _wcsicmp(look.c_str(), L"dark") == 0 ? Dark : _wcsicmp(look.c_str(), L"light") == 0 ? Light : Auto;
     checkRelease = GetPrivateProfileIntW(L"Options", L"CheckUpdate", 1, path.c_str()) != 0;
     holdRefresh = GetPrivateProfileIntW(L"Options", L"HoldRefresh", 1, path.c_str()) != 0;
-    holdSeconds = (int)GetPrivateProfileIntW(L"Options", L"HoldRefreshSeconds", 3, path.c_str());
-    holdSeconds = std::min(std::max(holdSeconds, 2), 30);
+    holdSeconds = (int)GetPrivateProfileIntW(L"Options", L"HoldRefreshSeconds", 2, path.c_str());
+    holdSeconds = std::min(std::max(holdSeconds, 1), 30);
     newerSeen = IniGet(path, L"Update", L"Latest");
+    // On unless the file says otherwise: on a computer that never had this option it is on. (The file says so
+    // from the first time anything is saved.)
+    radarReset = GetPrivateProfileIntW(L"Options", L"RadarReset", 1, path.c_str()) != 0;
+    gameFolder = IniGet(path, L"Game", L"Folder");
 
     // "vid:pid" pairs in hex separated by blanks or commas; "*" matches any pid.
     // 5045 is the vendor id of the virtual pads created by the older PES 2021 Setting Pro tool.
@@ -158,13 +161,14 @@ void Config::Save() const
     WritePrivateProfileStringW(L"Options", L"KeyboardFirst", keyboardFirst ? L"1" : L"0", path.c_str());
     WritePrivateProfileStringW(L"Options", L"Prereg", nullptr, path.c_str());   // an option of earlier versions
     WritePrivateProfileStringW(L"Options", L"Live", live ? L"1" : L"0", path.c_str());
-    WritePrivateProfileStringW(L"Options", L"AutoAdd", autoAdd ? L"1" : L"0", path.c_str());
     WritePrivateProfileStringW(L"Options", L"Rumble", vibration == VibrationOff ? L"off" : vibration == VibrationStrong ? L"strong" : L"normal",
         path.c_str());
     WritePrivateProfileStringW(L"Options", L"TriggerRumble", Fmt(L"%d", triggerPercent).c_str(), path.c_str());
     WritePrivateProfileStringW(L"Options", L"Theme", theme == Dark ? L"dark" : theme == Light ? L"light" : L"auto", path.c_str());
     WritePrivateProfileStringW(L"Options", L"CheckUpdate", checkRelease ? L"1" : L"0", path.c_str());
     WritePrivateProfileStringW(L"Update", L"Latest", newerSeen.empty() ? nullptr : newerSeen.c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Options", L"RadarReset", radarReset ? L"1" : L"0", path.c_str());
+    WritePrivateProfileStringW(L"Game", L"Folder", gameFolder.empty() ? nullptr : gameFolder.c_str(), path.c_str());
     std::wstring text;
     for (const auto& e : ignore) {
         if (!text.empty()) text += L" ";
@@ -370,6 +374,7 @@ PadState FromXusb(const XusbState& x)
     case 0x2: st.hat = 2; break;
     case 0x4: st.hat = 3; break;
     }
+    st.hatWays = ((x.buttons & 0x1) ? 1 : 0) | ((x.buttons & 0x8) ? 2 : 0) | ((x.buttons & 0x2) ? 4 : 0) | ((x.buttons & 0x4) ? 8 : 0);
     return st;
 }
 
@@ -382,7 +387,12 @@ PadState ToState(const DIJOYSTATE2& raw, int povs)
     for (int b = 0; b < 128; b++) st.button[b] = (raw.rgbButtons[b] & 0x80) != 0;
     // A hat reports its direction in hundredths of a degree, clockwise from "up"; only the four straight ones count.
     const DWORD pov = raw.rgdwPOV[0];
-    if (povs > 0 && LOWORD(pov) != 0xFFFF && pov % 9000 == 0) st.hat = (int)(pov / 9000) % 4;
+    if (povs > 0 && LOWORD(pov) != 0xFFFF) {
+        if (pov % 9000 == 0) st.hat = (int)(pov / 9000) % 4;
+        // The eight ways a hat can be pushed, 45 degrees apart; one that reports finer steps counts for the nearest.
+        static const int kWays[8] = { 1, 1 | 2, 2, 2 | 4, 4, 4 | 8, 8, 8 | 1 };
+        st.hatWays = kWays[((pov + 2250) / 4500) % 8];
+    }
     return st;
 }
 

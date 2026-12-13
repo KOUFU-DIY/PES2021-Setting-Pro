@@ -172,6 +172,13 @@ void Canvas::Chevron(float cx, float cy, bool up, Color c)
     g_.DrawLines(&pen, pts, 3);
 }
 
+void Canvas::Person(float cx, float cy, Color c)
+{
+    Gdiplus::SolidBrush brush(c);
+    g_.FillEllipse(&brush, (cx - 2.4f) * k_, (cy - 5.4f) * k_, 4.8f * k_, 4.8f * k_);
+    g_.FillPie(&brush, (cx - 4.4f) * k_, (cy + 0.4f) * k_, 8.8f * k_, 9.6f * k_, 180.0f, 180.0f);
+}
+
 void Canvas::Icon(HICON icon, float x, float y, float size)
 {
     if (!icon) return;

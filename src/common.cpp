@@ -39,6 +39,24 @@ std::wstring Fmt(const wchar_t* fmt, ...)
     return buf;
 }
 
+std::wstring FromUtf8(const char* bytes, size_t size)
+{
+    size_t length = 0;
+    while (length < size && bytes[length]) length++;
+    if (!length) return L"";
+    std::wstring text(MultiByteToWideChar(CP_UTF8, 0, bytes, (int)length, nullptr, 0), L'\0');
+    if (!text.empty()) MultiByteToWideChar(CP_UTF8, 0, bytes, (int)length, &text[0], (int)text.size());
+    return text;
+}
+
+std::string ToUtf8(const std::wstring& text)
+{
+    if (text.empty()) return "";
+    std::string bytes(WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), nullptr, 0, nullptr, nullptr), '\0');
+    if (!bytes.empty()) WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), &bytes[0], (int)bytes.size(), nullptr, nullptr);
+    return bytes;
+}
+
 std::wstring WinErr(DWORD code)
 {
     wchar_t* msg = nullptr;

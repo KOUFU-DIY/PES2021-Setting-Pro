@@ -6,6 +6,10 @@ dist/
 # reference screenshots of the official settings program: they show the machine they were taken on
 doc/ui/
 
+# design drafts of the windows of 2.2: drawn with the names of real players
+doc/ui-mockup-ingame-*.png
+tools/make-ui-mockup-ingame.ps1
+
 # editor and assistant settings of whoever works here
 .vs/
 .vscode/

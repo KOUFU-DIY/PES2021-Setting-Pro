@@ -1,5 +1,7 @@
 #include "live.h"
+#include "gamesave.h"
 #include "log.h"
+#include "sysdata.h"
 #include <dbt.h>
 #include <tlhelp32.h>
 
@@ -63,6 +65,57 @@ const size_t kVibrationBlock = 0x150;
 const size_t kVibrationQueues = 0x50;           // the queues in that block: 0x20 bytes each, {begin, end, capacity, start time}
 const size_t kVibrationStep = 12;               // a queued step: float left, float right, float seconds
 const GUID kHidInterfaceClass = { 0x4D1E55B2, 0xF16F, 0x11CF, { 0x88, 0xCB, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30 } };
+
+// The game's system data (doc/system-save-protocol.md): one block that begins with what the system save holds
+// and goes on with what only exists while the game runs. The pointer to it is at +0x50 of the game's global
+// manager, whose pointer is at this RVA.
+const uint64_t kRvaGlobal = 0x3705E10;
+const uint64_t kGlobalSystem = 0x50;
+const uint64_t kSysPersonal = 0x4;              // the 32 sets of personal data, each beginning with its name (UTF-8)
+const uint64_t kPersonalSize = 0x980;
+const size_t kPersonalName = 46;
+const uint64_t kSysMatch = 0x35960;             // the match that is set up
+const uint64_t kMatchKits = 0x120;              // uint32 each: the kit of the home players, of the away players (then the keepers')
+const uint64_t kMatchTeam[2] = { 0x138, 0x7C8 };    // home, away
+const uint64_t kTeamName = 0x04, kTeamTag = 0x4A;   // in a team: its name and its short name, UTF-8
+const size_t kTeamHead = 0x60;                  // ... which end here
+const uint64_t kTeamKits = 0x5DA;               // ... and its kits, 8 bytes each: the main colour (R G B) comes first
+const uint64_t kSysSeats = 0x3F308;             // what was chosen when sides were last confirmed: tables that begin with controllers 1..8
+const uint64_t kSeatSide = 0x2D;                // bytes: 0 = in the middle (does not play), 1 = home, 2 = away
+const uint64_t kSeatPersonal = 0x45;            // bytes: the set of personal data, 0..31; 32 = nobody on that controller
+const uint64_t kSysChanged = 0x3FCC6;           // byte: the part that goes into the save was changed; the game saves it at the next menu
+const uint64_t kSysCameraPlace = 0x3FCC8;       // uint32: which of the seven camera sets is in use, 0..6
+const uint64_t kRvaMatch = 0x36F3DC8;           // pointer to the match object, null while no match runs
+
+// What a running match shares between its parts (doc/system-save-protocol.md, section 5.6). The match object
+// begins with accessors of 0x28 bytes: {what it is, byte "in use", pointer to a holder}. A holder is {what it
+// is, a count, pointer to the data}. The data is a uint32 and then twice the same thing: the part that is read
+// ("front") and the part that is written ("back") - whoever changes it writes the back part and then copies all
+// of it over the front part. Two of them have to do with the camera:
+struct MatchBlock {
+    uint64_t accessor;                          // where its accessor is in the match object
+    uint64_t rvaAccessor, rvaHolder;            // what the accessor and the holder begin with
+    size_t size;                                // of one part
+};
+const MatchBlock kMatchCameras = { 0x50, 0x259CB80, 0x259CAE0, sysdata::kMatchCamera };    // the cameras (sysdata.h)
+const MatchBlock kMatchView = { 0x2A8, 0x2596B40, 0x2596AA0, 0x90 };       // the state of the match, with these in it:
+const uint64_t kViewCamera = 0x44;              // byte: the kind of camera in use; byte: the second byte of its set
+const size_t kViewFractions = 4;                // ... from there: three floats, zoom, height and angle of it
+const size_t kViewValid = 16;                   // ... and a byte that is 1 once they have been set
+const size_t kViewCameraSize = 17;
+
+// The side selection screen (doc/system-save-protocol.md, section 3.6). While it is open the pointer at this RVA
+// leads to it, and it holds a panel with one row for each of the eight controllers. What the objects are is told
+// by the address they begin with.
+const uint64_t kRvaSideScreen = 0x36FDF30;
+const uint64_t kScreenPanel = 0x58;             // in the screen: pointer to the panel
+const uint64_t kRvaPanelVtable = 0x2673558;     // what the panel begins with
+const uint64_t kPanelRows = 0x90;               // in the panel: eight pointers, the rows of controllers 1..8
+const uint64_t kRvaRowVtable = 0x2715608;       // what a row begins with
+const uint64_t kRowActive = 0x90;               // byte: something is connected to the controller
+const uint64_t kRowPersonal = 0x98;             // int32: the set of personal data shown above the pad, 0..31; 32 = none
+const uint64_t kRowColumn = 0xA4;               // int32: where the pad stands: 0 = home, 1 = middle, 2 = away
+const size_t kRowSize = 0xA8;
 
 #pragma pack(push, 1)
 struct SlotEntry {
@@ -1373,6 +1426,310 @@ bool LiveGame::ReadVibration(Vibration& v) const
     return true;
 }
 
+bool LiveGame::Players::Any() const
+{
+    for (const Seat& s : seat)
+        if (s.taken) return true;
+    return false;
+}
+
+bool LiveGame::Players::Same(const Players& other) const
+{
+    for (int c = 0; c < 8; c++) {
+        const Seat& a = seat[c];
+        const Seat& b = other.seat[c];
+        if (a.taken != b.taken || a.side != b.side || a.data != b.data || a.name != b.name) return false;
+    }
+    if (choosing != other.choosing || inMatch != other.inMatch) return false;
+    for (int t = 0; t < 2; t++) {
+        const Team& a = team[t];
+        const Team& b = other.team[t];
+        if (a.name != b.name || a.tag != b.tag || a.hasColour != b.hasColour || a.r != b.r || a.g != b.g || a.b != b.b) return false;
+    }
+    return true;
+}
+
+bool LiveGame::ReadPlayers(Players& p) const
+{
+    p = Players();
+    uint64_t global = 0, sys = 0;
+    if (!base_ || !buildOk_ || !ReadValue(base_ + kRvaGlobal, global) || !global) return false;
+    if (!ReadValue(global + kGlobalSystem, sys) || !sys) return false;
+    const auto nameOf = [&](int data) {
+        char name[kPersonalName] = {};
+        std::wstring text;
+        if (Read(sys + kSysPersonal + data * kPersonalSize, name, sizeof name)) text = FromUtf8(name, sizeof name);
+        return text.empty() ? Fmt(L"玩家 %d", data + 1) : text;       // what the game writes above the pad of a set without a name
+    };
+
+    // The side selection screen, when it is open: a row for every controller.
+    uint64_t screen = 0, panel = 0, panelVtable = 0, rows[8] = {};
+    if (ReadValue(base_ + kRvaSideScreen, screen) && screen && ReadValue(screen + kScreenPanel, panel) && panel &&
+        ReadValue(panel, panelVtable) && panelVtable == base_ + kRvaPanelVtable && Read(panel + kPanelRows, rows, sizeof rows)) {
+        Players now;
+        bool whole = true;      // all eight rows are what they are taken for
+        for (int c = 0; c < 8 && whole; c++) {
+            uint8_t row[kRowSize] = {};
+            uint64_t rowVtable = 0;
+            int32_t data = -1, column = -1;
+            if (rows[c] && Read(rows[c], row, sizeof row)) {
+                memcpy(&rowVtable, row, sizeof rowVtable);
+                memcpy(&data, row + kRowPersonal, sizeof data);
+                memcpy(&column, row + kRowColumn, sizeof column);
+            }
+            whole = rowVtable == base_ + kRvaRowVtable && data >= 0 && data <= 32 && column >= 0 && column <= 2;
+            if (!whole || !row[kRowActive]) continue;
+            Players::Seat& s = now.seat[c];
+            s.taken = true;
+            s.side = column == 0 ? 1 : column == 2 ? 2 : 0;
+            if (data < 32) {
+                s.data = data;
+                s.name = nameOf(data);
+            }
+        }
+        if (whole) {
+            p = now;
+            p.choosing = true;
+        }
+    }
+
+    // Otherwise what the game wrote down when sides were last confirmed: for every controller a side and a set of
+    // personal data. During a match that is who plays; afterwards it is left as it was.
+    if (!p.choosing) {
+        uint8_t side[8], data[8];
+        if (!Read(sys + kSysSeats + kSeatSide, side, sizeof side) || !Read(sys + kSysSeats + kSeatPersonal, data, sizeof data)) return false;
+        for (int c = 0; c < 8; c++) {
+            // Other values than these: this is not, or not yet, what it is taken for.
+            if (side[c] > 2 || data[c] > 32) {
+                p = Players();
+                return false;
+            }
+            if (data[c] >= 32) continue;
+            Players::Seat& s = p.seat[c];
+            s.taken = true;
+            s.side = side[c];
+            s.data = data[c];
+            s.name = nameOf(data[c]);
+        }
+    }
+    uint64_t match = 0;
+    p.inMatch = ReadValue(base_ + kRvaMatch, match) && match != 0;
+
+    uint32_t kits[2] = {};
+    const bool hasKits = Read(sys + kSysMatch + kMatchKits, kits, sizeof kits);
+    for (int t = 0; t < 2; t++) {
+        const uint64_t at = sys + kSysMatch + kMatchTeam[t];
+        char head[kTeamHead] = {};
+        if (!Read(at, head, sizeof head)) continue;
+        Players::Team& team = p.team[t];
+        team.name = FromUtf8(head + kTeamName, kTeamTag - kTeamName);
+        team.tag = FromUtf8(head + kTeamTag, kTeamHead - kTeamTag);
+        // The kit is the low part of the number; in the team's table the keeper's kit stands after the first two.
+        const uint32_t kit = kits[t] & 0x3FFF;
+        uint8_t colours[8] = {};
+        static const uint8_t kNone[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+        if (!hasKits || kit > 9 || !Read(at + kTeamKits + (kit < 2 ? kit : kit + 1) * 8, colours, sizeof colours)) continue;
+        if (memcmp(colours, kNone, sizeof kNone) == 0 && colours[6] == 0x91) continue;     // a kit the team does not have
+        team.hasColour = true;
+        team.r = colours[0];
+        team.g = colours[1];
+        team.b = colours[2];
+    }
+    return true;
+}
+
+bool LiveGame::ReadMatch(bool& running) const
+{
+    uint64_t match = 0;
+    running = false;
+    if (!base_ || !buildOk_ || !ReadValue(base_ + kRvaMatch, match)) return false;
+    running = match != 0;
+    return true;
+}
+
+// Where the game's system data is. False when it is not there (yet), or when what stands where its options
+// should be cannot be options.
+bool LiveGame::SystemAt(uint64_t& sys) const
+{
+    uint64_t global = 0;
+    uint8_t options[sysdata::kOptionsSize];
+    sys = 0;
+    return base_ && buildOk_ && ReadValue(base_ + kRvaGlobal, global) && global && ReadValue(global + kGlobalSystem, sys) && sys &&
+           Read(sys + sysdata::kOptions, options, sizeof options) && sysdata::LooksRight(options);
+}
+
+bool LiveGame::ReadSystem(std::vector<uint8_t>& block) const
+{
+    uint64_t sys = 0;
+    block.assign(kSystemSize, 0);
+    if (SystemAt(sys) && Read(sys, block.data(), block.size()) && sysdata::LooksRight(block.data() + sysdata::kOptions)) return true;
+    block.clear();
+    return false;
+}
+
+bool LiveGame::WriteSystem(size_t offset, const void* bytes, size_t size) const
+{
+    uint64_t sys = 0;
+    if (!size || offset + size > kSystemSize || !SystemAt(sys) || !Write(sys + offset, bytes, size)) return false;
+    // Without the mark the change still holds, as long as the game runs; with it the game also saves it.
+    const uint8_t changed = 1;
+    Write(sys + kSysChanged, &changed, sizeof changed);
+    return true;
+}
+
+bool LiveGame::SetVibration(bool on) const
+{
+    uint64_t sys = 0;
+    uint32_t flags = 0;
+    if (!SystemAt(sys) || !ReadValue(sys + sysdata::kFlags, flags)) return false;
+    flags = on ? (flags | 1) : (flags & ~1u);
+    uint8_t off[8];
+    memset(off, on ? 0 : 1, sizeof off);
+    return WriteSystem(sysdata::kFlags, &flags, sizeof flags) && Write(base_ + kRvaVibration, off, sizeof off);
+}
+
+bool LiveGame::ReadCameraPlace(int& place) const
+{
+    uint64_t sys = 0;
+    uint32_t value = 0;
+    if (!SystemAt(sys) || !ReadValue(sys + kSysCameraPlace, value) || value >= (uint32_t)sysdata::kCameraSets) return false;
+    place = (int)value;
+    return true;
+}
+
+// Where a running match keeps what it knows of the camera: the front and the back part of the cameras, and of
+// the state of the match. running: a match is going on. False when that cannot be told, or when a match runs
+// and something on the way there is not what it is expected to be.
+bool LiveGame::FindMatchCamera(uint64_t camera[2], uint64_t view[2], bool& running) const
+{
+    uint64_t match = 0;
+    running = false;
+    if (!base_ || !buildOk_ || !ReadValue(base_ + kRvaMatch, match)) return false;
+    if (!match) return true;
+    running = true;
+    const auto find = [&](const MatchBlock& block, uint64_t part[2]) {
+        struct {
+            uint64_t what;
+            uint8_t inUse, unused[7];
+            uint64_t holder;
+        } accessor = {};
+        struct {
+            uint64_t what, count, data;
+        } holder = {};
+        if (!ReadValue(match + block.accessor, accessor) || accessor.what != base_ + block.rvaAccessor || accessor.inUse != 1 || !accessor.holder) return false;
+        if (!ReadValue(accessor.holder, holder) || holder.what != base_ + block.rvaHolder || !holder.data) return false;
+        part[0] = holder.data + 4;
+        part[1] = part[0] + block.size;
+        return true;
+    };
+    return find(kMatchCameras, camera) && find(kMatchView, view);
+}
+
+namespace {
+
+std::wstring HexOf(const uint8_t* bytes, size_t size)
+{
+    std::wstring text;
+    for (size_t i = 0; i < size; i++) text += Fmt(i ? L" %02X" : L"%02X", (unsigned)bytes[i]);
+    return text;
+}
+
+// What the state of a match holds for a camera (its five bytes), from kViewCamera on. The two bytes nothing is
+// known about are taken from what stands there (`from`).
+void ViewOf(const uint8_t* camera, const uint8_t* from, uint8_t out[kViewCameraSize])
+{
+    float fractions[3];
+    sysdata::MatchCameraFractions(camera, fractions);
+    memcpy(out, from, kViewCameraSize);
+    out[0] = sysdata::MatchCameraKind(camera);
+    out[1] = camera[1];
+    memcpy(out + kViewFractions, fractions, sizeof fractions);
+    out[kViewValid] = 1;
+}
+
+bool ViewIs(const uint8_t* part, const uint8_t* camera)
+{
+    uint8_t expected[kViewCameraSize];
+    ViewOf(camera, part, expected);
+    return memcmp(part, expected, sizeof expected) == 0;
+}
+
+} // namespace
+
+sysdata::CameraShown LiveGame::WriteMatchCamera(const uint8_t* before, const uint8_t* after, int inUse, std::wstring& detail) const
+{
+    using namespace sysdata;
+    detail.clear();
+    uint64_t cameraAt[2] = {}, viewAt[2] = {};
+    bool running = false;
+    const bool found = FindMatchCamera(cameraAt, viewAt, running);
+    if (!running || inUse < 0 || inUse >= kCameraSets) return CameraNoMatch;
+    uint8_t was[kMatchCamera], now[kMatchCamera];
+    MatchCameraOf(before, inUse, was);
+    MatchCameraOf(after, inUse, now);
+    if (memcmp(was, now, sizeof was) == 0) return CameraSame;
+    if (!found) {
+        detail = L"比赛的镜头数据不在预期的位置";
+        return CameraNotShown;
+    }
+    // front, then back
+    uint8_t camera[2][kMatchCamera], view[2][kViewCameraSize];
+    const auto readParts = [&] {
+        for (int i = 0; i < 2; i++)
+            if (!Read(cameraAt[i], camera[i], kMatchCamera) || !Read(viewAt[i] + kViewCamera, view[i], kViewCameraSize)) return false;
+        return true;
+    };
+    const auto partsAre = [&](const uint8_t* cameras) {
+        for (int i = 0; i < 2; i++)
+            if (memcmp(camera[i], cameras, kMatchCamera) != 0 || !ViewIs(view[i], cameras)) return false;
+        return true;
+    };
+    if (!readParts()) {
+        detail = L"比赛的镜头数据读不到";
+        return CameraNotShown;
+    }
+    const std::wstring change = HexOf(was, kMatchCamera) + L" → " + HexOf(now, kMatchCamera);
+    if (partsAre(now)) {      // the game was faster: it made its copy anew in the meantime
+        detail = L"比赛的镜头数据已经是新的了（" + change + L"）";
+        return CameraShownNow;
+    }
+    if (!partsAre(was)) {
+        detail = Fmt(L"比赛的镜头数据和按设置算出来的不一样，没有动它：按设置应为 %s，实际是 %s / %s，比赛状态里是 %s / %s",
+            HexOf(was, kMatchCamera).c_str(), HexOf(camera[0], kMatchCamera).c_str(), HexOf(camera[1], kMatchCamera).c_str(),
+            HexOf(view[0], kViewCameraSize).c_str(), HexOf(view[1], kViewCameraSize).c_str());
+        return CameraNotShown;
+    }
+    // As the game does it: the back parts first, then the front ones - the state of the match before the cameras.
+    // The state of the match only says something about the camera in use, the first of the three.
+    const bool first = memcmp(was, now, kMatchCameraOne) != 0;
+    uint8_t next[2][kViewCameraSize];
+    for (int i = 0; i < 2; i++) ViewOf(now, view[i], next[i]);
+    bool ok = Write(cameraAt[1], now, kMatchCamera);
+    if (first) ok = ok && Write(viewAt[1] + kViewCamera, next[1], kViewValid) && Write(viewAt[0] + kViewCamera, next[0], kViewValid);
+    ok = ok && Write(cameraAt[0], now, kMatchCamera);
+    if (!ok) {
+        detail = L"比赛的镜头数据没有写进去（" + change + L"）";
+        return CameraNotShown;
+    }
+    // Looked at once more: it has to hold.
+    if (!readParts() || !partsAre(now)) {
+        detail = L"比赛的镜头数据写进去之后又不一样了（" + change + L"）";
+        return CameraNotShown;
+    }
+    detail = L"比赛的镜头数据 " + change;
+    return CameraShownNow;
+}
+
+std::wstring LiveGame::Folder() const
+{
+    wchar_t path[1024];
+    DWORD size = _countof(path);
+    if (!process_ || !QueryFullProcessImageNameW(process_, 0, path, &size)) return L"";
+    const std::wstring file(path, size);
+    const size_t slash = file.find_last_of(L'\\');
+    return slash == std::wstring::npos ? L"" : file.substr(0, slash);
+}
+
 std::wstring LiveGame::Diagnostics(bool deep)
 {
     std::wstring out;
@@ -1423,6 +1780,75 @@ std::wstring LiveGame::Diagnostics(bool deep)
             if (vib.left[c] > 0 || vib.right[c] > 0) playing += Fmt(L" 控制器%d=左%.2f/右%.2f", c + 1, vib.left[c], vib.right[c]);
         }
         out += Fmt(L"震动: 游戏内的手柄振动选项=%s  此刻%s\r\n", off ? L"关" : L"开", playing.empty() ? L" 没有震动" : playing.c_str());
+    }
+
+    Players seated;
+    if (ReadPlayers(seated)) {
+        static const wchar_t* const kSide[3] = { L"中间", L"主队", L"客队" };
+        std::wstring who;
+        for (int c = 0; c < 8; c++) {
+            const Players::Seat& s = seated.seat[c];
+            if (s.taken) who += Fmt(L" 控制器%d=%s(%s，%s)", c + 1, s.data < 0 ? L"未选" : s.name.c_str(), s.data < 0 ? L"-" : Fmt(L"个人数据 %d", s.data + 1).c_str(), kSide[s.side]);
+        }
+        out += Fmt(L"选边（%s）:%s\r\n", seated.choosing ? L"选边界面开着，实时" : seated.inMatch ? L"上次确认的，比赛进行中" : L"上次确认的，现在没有比赛",
+            who.empty() ? L" 没有控制器入座" : who.c_str());
+        for (int t = 0; t < 2; t++) {
+            const Players::Team& team = seated.team[t];
+            out += Fmt(L"  %s: %s（%s）  球衣主色=%s\r\n", kSide[t + 1], team.name.c_str(), team.tag.c_str(),
+                team.hasColour ? Fmt(L"%02X %02X %02X", (unsigned)team.r, (unsigned)team.g, (unsigned)team.b).c_str() : L"读不到");
+        }
+    } else {
+        out += L"选边: 读不到\r\n";
+    }
+
+    std::vector<uint8_t> options;
+    if (ReadSystem(options)) {
+        const uint8_t* s = options.data();
+        uint32_t flags = 0, language = 0;
+        memcpy(&flags, s + sysdata::kFlags, sizeof flags);
+        memcpy(&language, s + sysdata::kCommentary, sizeof language);
+        const sysdata::Language* known = sysdata::FindLanguage(language);
+        out += Fmt(L"系统设置: 手柄振动=%s  雷达=%u 颜色 主队=%u 客队=%u  姓名框=%u 力度条=%u 光标=%u 体力=%u 时间比分=%u 操作指南=%u（0=显示）\r\n",
+            (flags & 1) ? L"开" : L"关", (unsigned)s[sysdata::kRadar], (unsigned)s[sysdata::kRadarColour], (unsigned)s[sysdata::kRadarColour + 1],
+            (unsigned)s[sysdata::kNameBox], (unsigned)s[sysdata::kGauge], (unsigned)s[sysdata::kCursor], (unsigned)s[sysdata::kStamina],
+            (unsigned)s[sysdata::kClock], (unsigned)s[sysdata::kGuide]);
+        std::wstring volumes;
+        for (int i = 0; i < sysdata::kVolumes; i++) volumes += Fmt(L" %u", (unsigned)s[sysdata::kVolume + i]);
+        out += Fmt(L"  音量=%s  比赛速度=%+d  解说语言=%u（%s）  游戏目录=%s\r\n", volumes.c_str(), (int)s[sysdata::kSpeed] - 2, language,
+            known ? known->name : L"不认识", Folder().c_str());
+        // The camera in use, and what a running match has made of the cameras - next to what this program takes
+        // the game to make of them (WriteMatchCamera only writes when the two agree). Nothing is written here.
+        int place = -1;
+        const uint8_t* sets = s + sysdata::kCamera;
+        if (!ReadCameraPlace(place) || !sysdata::CameraLooksRight(sets)) {
+            out += L"镜头: 读不到在用的是哪一套，或者内容和预期的不一样\r\n";
+        } else {
+            out += Fmt(L"镜头: 在用第 %d 套（%s）= %s\r\n", place, sysdata::kCameraPlaces[place], HexOf(sets + place * sysdata::kCameraSize, sysdata::kCameraSize).c_str());
+            uint64_t cameraAt[2] = {}, viewAt[2] = {};
+            bool running = false;
+            const bool found = FindMatchCamera(cameraAt, viewAt, running);
+            uint8_t expected[sysdata::kMatchCamera], camera[2][sysdata::kMatchCamera] = {}, view[2][kViewCameraSize] = {};
+            sysdata::MatchCameraOf(sets, place, expected);
+            if (!running) {
+                out += L"  没有比赛在进行\r\n";
+            } else if (!found) {
+                out += L"  比赛在进行，但它的镜头数据不在预期的位置\r\n";
+            } else if (!Read(cameraAt[0], camera[0], sizeof camera[0]) || !Read(cameraAt[1], camera[1], sizeof camera[1]) ||
+                       !Read(viewAt[0] + kViewCamera, view[0], sizeof view[0]) || !Read(viewAt[1] + kViewCamera, view[1], sizeof view[1])) {
+                out += L"  比赛在进行，但它的镜头数据读不到\r\n";
+            } else {
+                bool same = true;
+                for (int i = 0; i < 2; i++) same = same && memcmp(camera[i], expected, sizeof expected) == 0 && ViewIs(view[i], expected);
+                uint8_t viewExpected[kViewCameraSize];
+                ViewOf(expected, view[0], viewExpected);
+                out += Fmt(L"  比赛里的镜头: %s / %s\r\n  按设置应为:   %s  —— %s\r\n", HexOf(camera[0], sizeof camera[0]).c_str(),
+                    HexOf(camera[1], sizeof camera[1]).c_str(), HexOf(expected, sizeof expected).c_str(), same ? L"一致" : L"不一致");
+                out += Fmt(L"  比赛状态里的: %s / %s\r\n  按设置应为:   %s\r\n", HexOf(view[0], sizeof view[0]).c_str(), HexOf(view[1], sizeof view[1]).c_str(),
+                    HexOf(viewExpected, sizeof viewExpected).c_str());
+            }
+        }
+    } else {
+        out += L"系统设置: 读不到\r\n";
     }
 
     ReadValue(base_ + kRvaPadManager, manager);

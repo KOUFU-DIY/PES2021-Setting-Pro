@@ -172,10 +172,11 @@ bool RuleHeld(HidRule rule, const PadState& state, const bool hasAxis[8])
         }
         return false;
     }
-    case 0x0C: return state.hat == 0;
-    case 0x0D: return state.hat == 2;
-    case 0x0E: return state.hat == 3;
-    case 0x0F: return state.hat == 1;
+    // A hat pushed in between two directions holds both.
+    case 0x0C: return (state.hatWays & 1) != 0;
+    case 0x0D: return (state.hatWays & 4) != 0;
+    case 0x0E: return (state.hatWays & 8) != 0;
+    case 0x0F: return (state.hatWays & 2) != 0;
     }
     return false;
 }
@@ -186,6 +187,58 @@ void AssignRule(HidRule rules[24], int slot, HidRule rule)
     for (int i = 0; i < 24; i++)
         if (rules[i].type == rule.type && rules[i].index == rule.index) rules[i] = { 0xFF, 0 };
     rules[slot] = rule;
+}
+
+HeldKeys HeldIn(const HidRule rules[24], const PadState& state, const bool hasAxis[8])
+{
+    HeldKeys held;
+    for (int i = 0; i < 24; i++) held.slot[i] = RuleHeld(rules[i], state, hasAxis);
+    // A direction of the hat is the same control whatever number the rule carries.
+    const auto used = [&](HidRule rule) {
+        for (int i = 0; i < 24; i++)
+            if (rules[i].type == rule.type && (rule.type != 0x00 || rules[i].index == rule.index)) return true;
+        return false;
+    };
+    for (int b = 0; b < 128; b++) {
+        const HidRule rule = { 0x00, (uint8_t)b };
+        if (state.button[b] && !used(rule)) held.free.push_back(rule);
+    }
+    static const uint8_t kHat[4] = { 0x0C, 0x0F, 0x0D, 0x0E };     // up, right, down, left: the bits of PadState::hatWays
+    for (int way = 0; way < 4; way++) {
+        const HidRule rule = { kHat[way], 0 };
+        if ((state.hatWays & (1 << way)) && !used(rule)) held.free.push_back(rule);
+    }
+    return held;
+}
+
+bool SameHeld(const HeldKeys& a, const HeldKeys& b)
+{
+    if (memcmp(a.slot, b.slot, sizeof a.slot) != 0 || a.free.size() != b.free.size()) return false;
+    for (size_t i = 0; i < a.free.size(); i++)
+        if (a.free[i].type != b.free[i].type || a.free[i].index != b.free[i].index) return false;
+    return true;
+}
+
+std::vector<KeyCap> KeyCaps(const HeldKeys& held, const bool* hasAxis)
+{
+    std::vector<KeyCap> caps;
+    // The buttons in the order one names them, which is also the order the long presses are written in
+    // ("LT + LB + 选择"): A B X Y, LT RT, LB RB, L3 R3, select, start.
+    static const int kButtons[] = { 1, 2, 0, 3, 4, 5, 6, 7, 10, 11, 9, 8 };
+    for (int slot : kButtons)
+        if (held.slot[slot]) caps.push_back({ SlotName(slot), false });
+    // The d-pad and the sticks have four slots each - up, down, left, right - and are shown as one thing that
+    // points somewhere.
+    static const struct { int first; const wchar_t* name; } kWays[] = { { 12, L"十字键" }, { 16, L"左摇杆" }, { 20, L"右摇杆" } };
+    for (const auto& way : kWays) {
+        const bool up = held.slot[way.first], down = held.slot[way.first + 1], left = held.slot[way.first + 2], right = held.slot[way.first + 3];
+        if (!up && !down && !left && !right) continue;
+        static const wchar_t* const kArrow[3][3] = { { L"↖", L"↑", L"↗" }, { L"←", L"", L"→" }, { L"↙", L"↓", L"↘" } };
+        const wchar_t* arrow = kArrow[1 + (down ? 1 : 0) - (up ? 1 : 0)][1 + (right ? 1 : 0) - (left ? 1 : 0)];
+        caps.push_back({ *arrow ? Fmt(L"%s %s", way.name, arrow) : std::wstring(way.name), false });
+    }
+    for (const HidRule rule : held.free) caps.push_back({ RuleText(rule, hasAxis), true });
+    return caps;
 }
 
 // ---------------------------------------------------------------- display and network
@@ -279,7 +332,7 @@ bool UdpPortValid(uint32_t port)
 namespace {
 
 const wchar_t kClass[] = L"PES2021SettingsPro.Options";
-enum : UINT_PTR { T_WATCH = 1, T_CARET, T_STATE };
+enum : UINT_PTR { T_WATCH = 1, T_CARET, T_STATE, T_HELD };
 
 struct Rc {
     float x, y, w, h;
@@ -331,6 +384,10 @@ struct Win {
     PadState base;                      // pad: its controls when the wait began; what was held then does not count
     bool hasBase = false;
     ULONGLONG resetAsked = 0;           // when "defaults" was clicked first; it takes a second click
+
+    // What is held right now: the cells of those functions are lit, so that one sees where a press lands.
+    HeldKeys held;                      // pad: on the pad the window is about
+    bool keyDown[256] = {};             // keyboard: the keys that are down, by the code the game stores
 
     int port = -1;                      // the UDP port that is being typed, -1 = none
     std::wstring portText;
@@ -484,6 +541,54 @@ void WatchPad()
         for (int n = 1; n <= 8; n++)
             if (GuidEq(s.hid[n].guid, instance)) AssignRule(s.hid[n].rule, slot, rule);
     });
+}
+
+// Looks at what is held on the pad, through DirectInput like WatchPad: what lights up is what the game will see.
+void WatchHeld()
+{
+    HeldKeys now;
+    const PadDevice* pad = Pad();
+    const int n = PadSlot();
+    PadState state;
+    if (pad && n && w->host->input->Read(pad->instance, state)) now = HeldIn(Cur().hid[n].rule, state, pad->hasAxis);
+    if (SameHeld(now, w->held)) return;
+    w->held = now;
+    Redraw();
+}
+
+// A key of the keyboard went down or up.
+void TrackKey(WPARAM key, LPARAM info, bool down)
+{
+    const uint8_t code = KeyCodeFromMessage(key, info);
+    if (!code || w->keyDown[code] == down) return;
+    w->keyDown[code] = down;
+    Redraw();
+}
+
+// True when the cell of a button slot is to be lit: what it is set to is held right now.
+bool SlotLit(int slot)
+{
+    if (w->pad) return w->held.slot[slot];
+    const HidRule rule = Cur().hid[0].rule[slot];
+    return rule.type == 0x10 && w->keyDown[rule.index];
+}
+
+// What is held, in words, for the line below the table; empty when nothing is. warn: it is only something that
+// no function uses.
+std::wstring HeldNote(bool& warn)
+{
+    std::wstring names, loose;
+    for (int i = 0; i < 24; i++) {
+        if (!SlotLit(kSlotOrder[i])) continue;
+        if (!names.empty()) names += L"、";
+        names += SlotName(kSlotOrder[i]);
+    }
+    const PadDevice* pad = w->pad ? Pad() : nullptr;
+    for (const HidRule rule : w->held.free) loose += L"「" + RuleText(rule, pad ? pad->hasAxis : nullptr) + L"」";
+    warn = names.empty() && !loose.empty();
+    if (warn) return L"手柄上的" + loose + L"没有分配给任何功能。";
+    if (names.empty()) return L"";
+    return L"正在按：" + names + (loose.empty() ? L"" : L"；" + loose + L"没有分配给任何功能");
 }
 
 void BeginPort(int i)
@@ -723,13 +828,18 @@ void DrawGrid(Canvas& c, float top, const HidRule* rules, const bool* hasAxis)
     for (int i = 0; i < 24; i++) {
         const int slot = kSlotOrder[i], id = O_CELL + slot;
         const float x = kLeft + (i / 12) * 224, y = top + 7 + (i % 12) * kCell;
-        c.Text(SlotName(slot), x, y, 62, kCell, t.sub, Canvas::Left, false, 8.5f);
+        // What the slot is set to is held right now: the cell is filled, which a cell that waits is not.
+        const bool lit = rules && w->waiting != slot && SlotLit(slot);
+        c.Text(SlotName(slot), x, y, 62, kCell, lit ? t.liveText : t.sub, Canvas::Left, lit, 8.5f);
         const Rc cell = { x + 64, y + 2, 140, kCell - 4 };
         const bool hot = rules && w->hover == id, down = hot && w->pressed == id;
         if (w->waiting == slot) {
             c.Fill(cell.x, cell.y, cell.w, cell.h, 6, t.liveBg);
             c.Stroke(cell.x, cell.y, cell.w, cell.h, 6, t.live);
             c.Text(w->pad ? L"请按手柄…" : L"请按键…", cell.x, cell.y, cell.w, cell.h, t.liveText, Canvas::Center, false, 8.5f);
+        } else if (lit) {
+            c.Fill(cell.x, cell.y, cell.w, cell.h, 6, t.live);
+            c.Text(RuleText(rules[slot], hasAxis), cell.x + 4, cell.y, cell.w - 8, cell.h, t.onLive, Canvas::Center, true, 8.5f);
         } else {
             c.Fill(cell.x, cell.y, cell.w, cell.h, 6, down ? t.btnDown : hot ? t.btnHover : t.btn);
             c.Stroke(cell.x, cell.y, cell.w, cell.h, 6, t.line);
@@ -860,10 +970,19 @@ void Paint(HDC dc)
         buttons = w->page == PageKeyboard;
     }
 
-    // one line about what just happened; on a page of buttons, what to do there
+    // one line about what just happened; on a page of buttons, what is held, or else what to do there
     std::wstring note = w->note;
+    bool warn = w->warn && !w->note.empty();
+    if (buttons && w->waiting < 0) {        // the question of a cell that waits stays where it is
+        bool heldWarn = false;
+        const std::wstring held = HeldNote(heldWarn);
+        if (!held.empty()) {
+            note = held;
+            warn = heldWarn;
+        }
+    }
     if (note.empty() && buttons) note = w->pad ? L"点一格，再按手柄上想用的键。" : L"点一格，再按键盘上想用的键。";
-    c.Text(note, 14, height - 70, kW - 28, 20, w->warn && !w->note.empty() ? t.warn : t.sub);
+    c.Text(note, 14, height - 70, kW - 28, 20, warn ? t.warn : t.sub);
 
     // where a change goes from here
     const wchar_t* hint = L"改动立刻保存，重启游戏后生效。";
@@ -989,7 +1108,10 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         ApplyTitleBar(hwnd, ThemeFor(w->host->dark));
         // Keys are taken as they are pressed: no input method in between.
         ImmAssociateContext(hwnd, nullptr);
-        if (w->pad) SetTimer(hwnd, T_STATE, 400, nullptr);
+        if (w->pad) {
+            SetTimer(hwnd, T_STATE, 400, nullptr);
+            SetTimer(hwnd, T_HELD, 40, nullptr);
+        }
         return 0;
     case WM_DPICHANGED: {
         w->dpi = HIWORD(wp);
@@ -1010,6 +1132,8 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_TIMER:
         if (wp == T_WATCH && w->waiting >= 0 && w->pad) {
             WatchPad();
+        } else if (wp == T_HELD) {
+            WatchHeld();
         } else if (wp == T_CARET) {
             w->caretOn = !w->caretOn;
             Redraw();
@@ -1033,7 +1157,17 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
+        if (!w->pad) TrackKey(wp, lp, true);
         if (OnKeyDown(wp, lp)) return 0;
+        break;
+    case WM_KEYUP:
+    case WM_SYSKEYUP:
+        if (!w->pad) TrackKey(wp, lp, false);
+        break;
+    case WM_KILLFOCUS:
+        // The keys that are let go while another window is in front are not heard of here.
+        memset(w->keyDown, 0, sizeof w->keyDown);
+        Redraw();
         break;
     case WM_CHAR:
         if (w->port >= 0 && wp >= L'0' && wp <= L'9') {

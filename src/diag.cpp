@@ -102,8 +102,8 @@ std::wstring DiagEnvironment(const std::wstring& settingsPath, const Config& cfg
     out += Fmt(L"设置文件: %s\r\n", settingsPath.c_str());
     std::wstring ignore;
     for (const auto& e : cfg.ignore) ignore += e.second == 0xFFFF ? Fmt(L"%04X:* ", e.first) : Fmt(L"%04X:%04X ", e.first, e.second);
-    out += Fmt(L"选项: 1号控制器留空=%d 自动应用=%d 插入手柄时自动更新=%d 震动=%s（扳机 %d%%） 忽略=%s\r\n", (int)cfg.keyboardFirst, (int)cfg.live,
-        (int)cfg.autoAdd, cfg.vibration == Config::VibrationOff ? L"不震动" : cfg.vibration == Config::VibrationStrong ? L"加强" : L"原版",
+    out += Fmt(L"选项: 1号控制器留空=%d 自动应用=%d 震动=%s（扳机 %d%%） 忽略=%s\r\n", (int)cfg.keyboardFirst, (int)cfg.live,
+        cfg.vibration == Config::VibrationOff ? L"不震动" : cfg.vibration == Config::VibrationStrong ? L"加强" : L"原版",
         cfg.triggerPercent, ignore.c_str());
     return out;
 }

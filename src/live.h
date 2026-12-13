@@ -2,6 +2,7 @@
 // The mechanism and the addresses are described in doc/settings-protocol.md, section 7.
 #pragma once
 #include "devices.h"
+#include "sysdata.h"
 
 class LiveGame {
 public:
@@ -85,6 +86,63 @@ public:
     // Reads it from the game opened by Open(). False when the memory cannot be read. Never writes.
     bool ReadVibration(Vibration& v) const;
 
+    // Who plays on each controller. Each controller that takes part has a side and one of the 32 sets of personal
+    // data, which is how the game knows its players. While sides are being chosen this is read from the side
+    // selection screen itself, where it changes with every move of a pad. The game writes it into its system data
+    // when the choice is confirmed, and that is what is read otherwise: who plays, during a match - and still the
+    // same after it, until sides are confirmed again (doc/system-save-protocol.md, sections 3.5 and 3.6).
+    // The two teams are those of the match that is set up.
+    struct Players {
+        struct Seat {
+            bool taken = false;         // the controller takes part
+            int side = 0;               // 0 = in the middle, 1 = home, 2 = away
+            int data = -1;              // the personal data it plays with, 0..31; -1 when none is chosen
+            std::wstring name;          // ... and its name; "玩家 3" when it was not given one, as the game writes it
+        };
+        struct Team {
+            std::wstring name, tag;     // "ARSENAL" and "ARS"; empty when they could not be read
+            bool hasColour = false;     // the main colour of the kit it plays in is known
+            uint8_t r = 0, g = 0, b = 0;
+        };
+        Seat seat[8];                   // by controller, 0-based
+        Team team[2];                   // home, away
+        bool choosing = false;          // read from the side selection screen, which is open
+        bool inMatch = false;           // a match is running
+        bool Any() const;               // a controller takes part
+        bool Same(const Players& other) const;
+    };
+    // Reads it from the game opened by Open(). False when the memory cannot be read or does not look like what
+    // it should be (the game is still starting). Never writes.
+    bool ReadPlayers(Players& p) const;
+
+    // Whether a match is going on: the game has a match object from when it sets a match up until that match is
+    // over. False when that cannot be told (the memory cannot be read) - which is not "no match". Never writes.
+    bool ReadMatch(bool& running) const;
+
+    // The game's system data (doc/system-save-protocol.md): what it keeps in memory of its system save - the
+    // options of its own "system settings" and the 32 sets of personal data. The first kSystemSize bytes
+    // (gamesave.h) are what goes into the save, and what is read and written here.
+    // Reads all of it. False when the memory cannot be read or does not look like what it should be.
+    bool ReadSystem(std::vector<uint8_t>& block) const;
+    // Changes bytes of it, and marks the data as changed, which makes the game save it when it next passes a
+    // menu. Only ever for something the user asked for. False when it did not get there.
+    bool WriteSystem(size_t offset, const void* bytes, size_t size) const;
+    // The game's own switch for the vibration of all pads. The game keeps it twice - as a bit of the system data
+    // and in the table that ReadVibration reads - and with both written it holds at once.
+    bool SetVibration(bool on) const;
+    // Which of its seven camera sets (sysdata.h) the game uses right now, 0..6. False when that cannot be told.
+    bool ReadCameraPlace(int& place) const;
+    // Gives a running match a change of the camera sets, so that it shows at once: what the match keeps of the
+    // cameras (sysdata.h, "what a running match keeps") is made what the game itself would make of the sets as
+    // they are now, written the way the game writes it. Only ever after the sets themselves were changed for
+    // something the user asked for.
+    // before, after: all seven sets as they were and as they are now. inUse: the set the game uses.
+    // Nothing is written unless what the match keeps is, right now, exactly what the game made of `before`.
+    // detail: what was found and done, for the log.
+    sysdata::CameraShown WriteMatchCamera(const uint8_t* before, const uint8_t* after, int inUse, std::wstring& detail) const;
+    // The folder the game runs from, without a "\" at its end; empty when it cannot be told.
+    std::wstring Folder() const;
+
     // Text dump of the game-side structures, for checking the analysis against a live process.
     std::wstring Diagnostics(bool deep);
 
@@ -128,6 +186,8 @@ private:
                    const std::vector<GameDevice>& game, LightPlan& plan);
     int ApplyLight(const SettingsData& want, const LightPlan& plan);
     void ReadBound(bool bound[8]) const;
+    bool SystemAt(uint64_t& sys) const;
+    bool FindMatchCamera(uint64_t camera[2], uint64_t view[2], bool& running) const;
 
     HANDLE process_ = nullptr;
     DWORD pid_ = 0;

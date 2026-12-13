@@ -47,6 +47,8 @@ public:
     void Dot(float cx, float cy, float r, Gdiplus::Color c, bool hollow = false);
     void Toggle(float x, float y, bool on);
     void Chevron(float cx, float cy, bool up, Gdiplus::Color c);
+    // A small figure, head and shoulders: what stands next to it is a player.
+    void Person(float cx, float cy, Gdiplus::Color c);
     void Icon(HICON icon, float x, float y, float size);
 
     const Theme& t;

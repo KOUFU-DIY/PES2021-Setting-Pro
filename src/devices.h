@@ -31,6 +31,7 @@ struct PadState {
     long axis[8] = {};          // 0..65535, in the order of PadDevice::hasAxis
     bool button[128] = {};
     int hat = -1;               // the first hat: 0 up, 1 right, 2 down, 3 left; -1 when centred or in between
+    int hatWays = 0;            // the same hat as the ways it is pushed, in between too: 1 up + 2 right + 4 down + 8 left
 };
 
 // "\\?\hid#vid_045e&pid_0b12&ig_00#8&24063626&0&0000#{...}" -> "HID\VID_045E&PID_0B12&IG_00\8&24063626&0&0000"
@@ -46,7 +47,6 @@ std::wstring PortOf(const std::wstring& path);
 struct Config {
     bool keyboardFirst = false; // controller 1 is left empty for the keyboard player
     bool live = true;           // apply changes to a running game automatically
-    bool autoAdd = true;        // seat new pads as they are plugged in
     // Vibration for pads in DirectInput mode, where the game itself sends none ("Rumble=off|normal|strong"):
     // Game = what the game works out, Strong = that plus the trigger motors of pads that have them.
     enum Vibration { VibrationOff, VibrationGame, VibrationStrong };
@@ -55,12 +55,17 @@ struct Config {
     enum Look { Auto, Light, Dark };
     Look theme = Auto;          // Auto follows Windows; only settable in the file ("Theme=auto|light|dark")
     bool checkRelease = true;   // look on GitHub for a newer release by itself; only settable in the file ("CheckUpdate=0|1")
-    // Holding LT and "select" on any pad makes the game take its pads in again, or starts a round of "press to
-    // take a seat" (see gui.cpp). Only settable in the file ("HoldRefresh=0|1", "HoldRefreshSeconds=" 2..30); the
-    // program never writes them, so that a default which changes reaches everybody who did not choose a value.
+    // What can be asked for on any pad with LT, "back" and the right stick (see "asked for on a pad" in gui.cpp):
+    // whether that is on, and how long a long press takes. Only settable in the file ("HoldRefresh=0|1",
+    // "HoldRefreshSeconds=" 1..30); the program never writes them, so that a default which changes reaches
+    // everybody who did not choose a value.
     bool holdRefresh = true;
-    int holdSeconds = 3;
+    int holdSeconds = 2;
     std::wstring newerSeen;     // the newer release the last check found, "" when there was none ("[Update] Latest=")
+    // The radar colours of both teams go back to "as the kits" whenever a match begins ("RadarReset=0|1"; the
+    // switch is in the system settings window, the doing in gui.cpp). On where nothing was ever chosen.
+    bool radarReset = true;
+    std::wstring gameFolder;    // where the game was last seen running, to know what is installed there ("[Game] Folder=")
     std::vector<std::pair<uint16_t, uint16_t>> ignore;  // vid, pid (0xFFFF = any pid)
 
     void Load();

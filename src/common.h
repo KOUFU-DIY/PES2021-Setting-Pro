@@ -24,6 +24,9 @@ std::wstring GuidStr(const GUID& g);
 bool GuidParse(const std::wstring& s, GUID& g);
 
 std::wstring Fmt(const wchar_t* fmt, ...);
+// A string of the game (UTF-8, ending at the first zero byte or after `size` bytes) as text, and text as UTF-8.
+std::wstring FromUtf8(const char* bytes, size_t size);
+std::string ToUtf8(const std::wstring& text);
 std::wstring WinErr(DWORD code);
 
 // Folder for this tool's own files (%APPDATA%\PES2021SettingsPro), created on demand.

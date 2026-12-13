@@ -30,6 +30,24 @@ void AssignRule(HidRule rules[24], int slot, HidRule rule);
 // its hat, its axis far out to its side. Never for a key or for "not assigned".
 bool RuleHeld(HidRule rule, const PadState& state, const bool hasAxis[8]);
 
+// What is held on a pad, seen through its button table: the functions whose controls are held, and the buttons
+// and hat directions held that no function uses. Axes without a function are left out: one that rests at an end
+// of its range - a trigger, on many pads - would count all the time.
+struct HeldKeys {
+    bool slot[24] = {};             // by button slot
+    std::vector<HidRule> free;      // the controls nothing uses, as rules
+};
+HeldKeys HeldIn(const HidRule rules[24], const PadState& state, const bool hasAxis[8]);
+bool SameHeld(const HeldKeys& a, const HeldKeys& b);
+// One thing to show for what is held: a function ("A", "LT"; a stick or the d-pad with an arrow for where it is
+// pushed: "左摇杆 ↖"), or a control without a function under its own name ("按钮 11").
+struct KeyCap {
+    std::wstring text;
+    bool free = false;
+};
+// hasAxis: as for RuleText.
+std::vector<KeyCap> KeyCaps(const HeldKeys& held, const bool* hasAxis);
+
 // ---------------------------------------------------------------- display and network
 
 struct ScreenSize {
