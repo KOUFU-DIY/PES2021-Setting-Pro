@@ -57,6 +57,7 @@ const uint64_t kLayerLockOwner = 0x30 + 0x10;   // CRITICAL_SECTION at +0x30 gua
 const uint64_t kLayerMap = 0x90;                // the map: pointer to the head node, then the number of entries
 const uint64_t kRvaPadRecordVtable = 0x2AC7C58; // device records of game controllers start with this
 const uint64_t kRecordGuid = 0x30;              // the record's own copy of the GUID; a pad object's kPadGuidPtr points here
+const uint64_t kRecordDevice = 0x10;            // the DirectInput device (IDirectInputDevice8W*) the record reads the pad through
 const size_t kMaxMapNodes = 64;                 // the game tracks 32 devices at most
 
 // Vibration: 8 "off" bytes, a lock, the table of patterns, then one queue per controller.
@@ -1404,6 +1405,39 @@ bool LiveGame::ReadDevices(std::vector<GameDevice>& out)
     return true;
 }
 
+bool LiveGame::FindPadRecord(const std::wstring& path, PadRecord& out) const
+{
+    out = PadRecord();
+    uint64_t layer = 0;
+    std::vector<MapEntry> map;
+    if (path.empty() || !ReadValue(base_ + kRvaPadLayer, layer) || !layer || !ReadDeviceMap(map)) return false;
+    for (const MapEntry& e : map) {
+        uint64_t vtable = 0;
+        if (!ReadValue(e.record, vtable) || vtable != base_ + kRvaPadRecordVtable) continue;       // the keyboard, the mouse
+        if (!SamePath(ReadPathAt(e.record + kRecordGuid + kPadPathAfterGuid), path)) continue;
+        uint64_t device = 0;
+        if (!ReadValue(e.record + kRecordDevice, device) || !device) return false;
+        out.record = e.record;
+        out.device = device;
+        out.layer = layer;
+        return true;
+    }
+    return false;
+}
+
+bool LiveGame::PadRecordHolds(const PadRecord& r) const
+{
+    uint64_t layer = 0, vtable = 0, device = 0;
+    return r.record && ReadValue(base_ + kRvaPadLayer, layer) && layer == r.layer && ReadValue(r.record, vtable) &&
+           vtable == base_ + kRvaPadRecordVtable && ReadValue(r.record + kRecordDevice, device) && device == r.device;
+}
+
+bool LiveGame::PadListBusy(const PadRecord& r) const
+{
+    uint64_t owner = 0;
+    return !r.layer || !ReadValue(r.layer + kLayerLockOwner, owner) || owner != 0;
+}
+
 bool LiveGame::ReadVibration(Vibration& v) const
 {
     uint8_t block[kVibrationBlock];
@@ -1586,6 +1620,16 @@ bool LiveGame::SetVibration(bool on) const
     uint8_t off[8];
     memset(off, on ? 0 : 1, sizeof off);
     return WriteSystem(sysdata::kFlags, &flags, sizeof flags) && Write(base_ + kRvaVibration, off, sizeof off);
+}
+
+bool LiveGame::ReadRadarColours(int colour[2]) const
+{
+    uint64_t sys = 0;
+    uint8_t chosen[2] = {};
+    if (!SystemAt(sys) || !Read(sys + sysdata::kRadarColour, chosen, sizeof chosen)) return false;
+    colour[0] = chosen[0];
+    colour[1] = chosen[1];
+    return chosen[0] < sysdata::kRadarColours && chosen[1] < sysdata::kRadarColours;
 }
 
 bool LiveGame::ReadCameraPlace(int& place) const

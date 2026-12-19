@@ -1,4 +1,5 @@
 #include "diag.h"
+#include "forward.h"
 #include "mapping.h"
 #include "rumble.h"
 #include <initguid.h>
@@ -142,9 +143,21 @@ std::wstring DiagDevices(const std::vector<PadDevice>& attached)
         out += L"    默认映射 " + RulesText(rules) + L"\r\n";
         out += L"    路径=" + d.path + L"\r\n";
         const std::wstring vibration = XusbInterfaceOf(d.path);
-        out += L"    震动接口=" + (vibration.empty() ? std::wstring(L"无（不是 Xbox 类手柄，本工具不能让它震动）") : vibration) + L"\r\n";
-        if (!vibration.empty())
+        if (!vibration.empty()) {
+            out += L"    震动接口=" + vibration + L"\r\n";
             out += std::wstring(L"    扳机马达=") + (XusbHasTriggerMotors(vibration) ? L"有（Xbox One 类手柄，「加强」会带上扳机）" : L"无（Xbox 360 类或虚拟手柄，只有两个主马达）") + L"\r\n";
+        } else if (d.playStation) {
+            // (What the forwarding would find is only read: neither the pad nor the game is touched.)
+            out += d.link == PadLink::Bluetooth
+                       ? L"    震动=蓝牙连接的 PS5 手柄：「蓝牙完整功能」开着才震动、亮灯（「手柄」窗口的「PS 手柄」页）。现在查到：" + forward::Check(d.path) + L"\r\n"
+                       : std::wstring(L"    震动=PS5 手柄（数据线）：本工具直接给它发震动和灯光\r\n");
+        } else {
+            out += L"    震动接口=无（不是 Xbox 类手柄，也不是 PS5 手柄，本工具不能让它震动）\r\n";
+        }
+        const std::wstring battery = d.battery.kind == PadBattery::Percent ? Fmt(L"%d%%%s", d.battery.value, d.battery.full ? L"（已充满）" : d.battery.charging ? L"（充电中）" : L"") :
+            d.battery.kind == PadBattery::Steps ? Fmt(L"%d/3", d.battery.value) : L"没有读到";
+        out += Fmt(L"    连接=%s  电量=%s%s\r\n", *LinkName(d.link) ? LinkName(d.link) : L"不知道", battery.c_str(),
+            d.firmware ? Fmt(L"  固件=%02X.%02X", d.firmware >> 8, d.firmware & 0xFF).c_str() : L"");
         out += DescribeNodeChain(d.path);
     }
     return out;

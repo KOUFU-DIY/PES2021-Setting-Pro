@@ -1,8 +1,12 @@
 #include "rumble.h"
+#include "ds5.h"
+#include "forward.h"
 #include "live.h"
 #include "log.h"
 #include <cfgmgr32.h>
+#include <algorithm>
 #include <cwctype>
+#include <memory>
 
 namespace {
 
@@ -16,8 +20,19 @@ const DWORD kIoctlSetState = 0x8000A010;
 // Found by asking the drivers of this PC (xinputhid for Xbox One type pads, ViGEmBus for virtual Xbox 360 pads)
 // while pressing one control after the other on a virtual pad; both answer in version 1.3.
 const DWORD kIoctlGetState = 0x8000E00C;
+// "Get battery information": 4 bytes {2, 1 (the version of the question), device index, 0 = the pad itself}. The
+// answer is 4 bytes: its version, the type of the battery and how full it is, as XINPUT_BATTERY_INFORMATION has
+// them. The next number in the driver's row of control codes after "get state"; taken from what is known of
+// xinput1_4.dll. Asked of real pads on 2026-12-18 (xinputhid): a Series pad on a cable answers 03 01 03 03 -
+// rechargeable, full - as XInput says of it; pads on Bluetooth and an Elite 2 on a cable answer 03 01 00 00,
+// which is XInput's "none" for them as well.
+const DWORD kIoctlGetBattery = 0x8000E018;
 
 const DWORD kPollMs = 4;            // how often the game's values are looked at
+const DWORD kIdleMs = 250;          // ... and how often when there is nothing to shake: only the lights are looked after
+const ULONGLONG kSignMs = 160;      // a sign to a player: this long on, this long off
+const uint8_t kSignStrength = 150;  // ... on both motors
+const ULONGLONG kBatteryMs = 60000; // how often a PS5 pad whose lights show its battery is asked for it
 const DWORD kRefreshMs = 500;       // how often it is checked who sits where
 const ULONGLONG kStuckMs = 4000;    // the game's longest pattern step is 0.6 s: anything on for this long is cut
 const ULONGLONG kResendMs = 1500;   // a four-motor command runs out after 2.55 s: a vibration that goes on is sent again in time
@@ -36,7 +51,25 @@ struct Seat {
     std::wstring hidPath;           // the pad the game has on this controller
     std::wstring interfacePath;     // its driver interface, empty when it has none
     HANDLE handle = INVALID_HANDLE_VALUE;
+    ds5::Pad pad;                   // a PS5 pad on a cable: open, and the only thing that sends to it
+    forward::Radio* radio = nullptr;    // a PS5 pad on Bluetooth: what reads it and sends to it; not this seat's to end
     PadMotors motors;               // what it was last told
+    std::wstring key;               // what the pad is known by where single pads are switched off (PadKey)
+    bool quiet = false;             // its vibration is switched off
+    // A sign to its player that is under way: on, off, on... - how many of these are left, the one that runs
+    // counted in (it is "on" while that number is odd), and when that one ends.
+    int signLeft = 0;
+    ULONGLONG signUntil = 0;
+    // What a PS5 pad was last told to show, so that it is told again only when that changes; -1 and 0xFFFFFFFF:
+    // nothing yet.
+    int leds = -1;
+    uint32_t colour = 0xFFFFFFFF;
+    int battery = -1;               // percent, as last read for the lights; -1 = not known
+    ULONGLONG batteryRead = 0;
+
+    // A PS5 pad that takes reports right now, whichever way.
+    bool Ps5() const { return pad.CanSend() || (radio && radio->Sending()); }
+    bool CanShake() const { return handle != INVALID_HANDLE_VALUE || Ps5(); }
 };
 
 void Release(Seat& s)
@@ -49,7 +82,126 @@ void Release(Seat& s)
         }
         CloseHandle(s.handle);
     }
-    s = Seat();
+    if (s.pad.IsOpen()) {
+        // Everything back as the pad had it: motors and triggers off, the lights its own again.
+        if (s.pad.CanSend()) s.pad.Release();
+        s.pad.Close();
+    }
+    // The same for a pad on Bluetooth; it goes on being read for the game.
+    if (s.radio) s.radio->LetGo();
+    s.radio = nullptr;
+    s.hidPath.clear();
+    s.interfacePath.clear();
+    s.handle = INVALID_HANDLE_VALUE;
+    s.motors = PadMotors();
+    s.key.clear();
+    s.quiet = false;
+    s.signLeft = 0;
+    s.signUntil = 0;
+    s.leds = -1;
+    s.colour = 0xFFFFFFFF;
+    s.battery = -1;
+    s.batteryRead = 0;
+}
+
+bool SamePath(const std::wstring& a, const std::wstring& b)
+{
+    return _wcsicmp(a.c_str(), b.c_str()) == 0;
+}
+
+// Whether a device path is that of a PS5 pad, and of one on Bluetooth - told from the path alone, before
+// anything is opened: a PS5 pad on Bluetooth is not to be touched at all (ds5.h).
+bool Ps5Path(const std::wstring& path, bool& bluetooth)
+{
+    std::wstring lower;
+    for (wchar_t ch : path) lower += (wchar_t)towlower(ch);
+    bluetooth = lower.find(L"{00001124-0000-1000-8000-00805f9b34fb}") != std::wstring::npos;
+    for (const wchar_t* pid : { L"0ce6", L"0df2" }) {       // DualSense, DualSense Edge
+        if (lower.find(std::wstring(L"vid_054c&pid_") + pid) != std::wstring::npos) return true;
+        if (lower.find(std::wstring(L"054c_pid&") + pid) != std::wstring::npos) return true;
+    }
+    return false;
+}
+
+// The colours the game draws a team in on its radar when one of its nine fixed colours is chosen, by the number
+// of the option (1 white, 2 "black", 3 yellow, 4 orange, 5 red, 6 pink, 7 purple, 8 blue, 9 green): the
+// constants the game builds that table from (PES2021.exe 1.1.0.0, the function at RVA 0x15145C0).
+const uint32_t kRadarRgb[10] = { 0, 0xFFFFFF, 0x858285, 0xFFFF59, 0xFF9C00, 0xE80069, 0xFF99CF, 0x852BF7, 0x00C2FF, 0x26B200 };
+
+// A kit's colour for the light bar: as bright as it goes (the light is dim for dark colours), and grey for a
+// black kit, which would be no light at all.
+uint32_t Bright(uint8_t r, uint8_t g, uint8_t b)
+{
+    const int top = std::max(r, std::max(g, b));
+    if (top < 40) return 0x505050;
+    return (uint32_t)((r * 255 / top) << 16 | (g * 255 / top) << 8 | (b * 255 / top));
+}
+
+// Makes a PS5 pad on controller c (0-based) show what `look` says. players: who plays for which team,
+// null when that is not known right now. radar: the radar colour chosen for the home and the away team, null
+// when not known. Only what changed is sent.
+void Show(Seat& s, int c, const RumbleBridge::Look& look, const LiveGame::Players* players, const int* radar, ULONGLONG now)
+{
+    // the five small lights
+    uint8_t lights = 0;
+    int brightness = look.ledBrightness;
+    if (look.leds == Config::LedsNumber) {
+        // One to five as the console shows them; six to eight look like one to three, a step dimmer.
+        const int number = c + 1;
+        lights = ds5::PlayerLights(number <= 5 ? number : number - 5);
+        if (number > 5) brightness = std::min(2, brightness + 1);
+    } else if (look.leds == Config::LedsBattery) {
+        if (s.radio) {
+            s.battery = s.radio->Battery();     // it has every report of the pad
+        } else if (!s.batteryRead || now - s.batteryRead >= kBatteryMs) {
+            ds5::State state;
+            s.batteryRead = now;
+            s.battery = s.pad.Read(state, 100) ? state.battery : -1;
+        }
+        // One light for every fifth, from the left.
+        static const uint8_t kBars[6] = { 0x00, 0x01, 0x03, 0x07, 0x0F, 0x1F };
+        lights = s.battery < 0 ? 0 : kBars[std::min(5, s.battery / 20 + 1)];
+    }
+    const int leds = lights | brightness << 8;
+    if (leds != s.leds) {
+        s.leds = leds;
+        if (s.radio) s.radio->Leds(lights, brightness);
+        else s.pad.PlayerLeds(lights, brightness);
+    }
+
+    // the light bar
+    uint32_t colour = 0;
+    const wchar_t* why = L"关";
+    if (look.lightbar == Config::BarCursor) {
+        colour = kCursorColours[c];
+        why = L"光标颜色";
+    } else if (look.lightbar == Config::BarOwn) {
+        colour = look.lightColour;
+        why = L"自选颜色";
+    } else if (look.lightbar == Config::BarKit || look.lightbar == Config::BarRadar) {
+        // In the middle, or nobody is choosing or playing: white, dim.
+        colour = 0x303030;
+        why = L"没有选边";
+        const int side = players && players->seat[c].taken ? players->seat[c].side : 0;
+        if (side == 1 || side == 2) {
+            const LiveGame::Players::Team& team = players->team[side - 1];
+            // The kit's colour only once the team is known: while sides are chosen the game holds one colour
+            // for both teams that belongs to neither, and no names (seen 2026-12-15).
+            const bool kit = team.hasColour && !team.name.empty();
+            colour = kit ? Bright(team.r, team.g, team.b) : side == 1 ? 0xFF2020 : 0x2040FF;
+            why = kit ? L"球衣色" : L"还不知道球衣，主队红、客队蓝";
+            if (look.lightbar == Config::BarRadar && radar && radar[side - 1] >= 1 && radar[side - 1] <= 9) {
+                colour = kRadarRgb[radar[side - 1]];
+                why = L"雷达颜色";
+            }
+        }
+    }
+    if (colour != s.colour) {
+        s.colour = colour;
+        if (s.radio) s.radio->Lightbar(colour);
+        else s.pad.Lightbar((uint8_t)(colour >> 16), (uint8_t)(colour >> 8), (uint8_t)colour);
+        Log(L"灯光: 控制器 %d 的灯条 = #%06X（%s）", c + 1, colour, why);
+    }
 }
 
 } // namespace
@@ -116,6 +268,17 @@ bool XusbRead(HANDLE h, XusbState& st)
     memcpy(&st.rightX, answer + 19, 2);
     memcpy(&st.rightY, answer + 21, 2);
     return true;
+}
+
+bool XusbBattery(HANDLE h, int& type, int& level)
+{
+    if (h == INVALID_HANDLE_VALUE) return false;
+    uint8_t ask[4] = { 2, 1, 0, 0 }, answer[4] = {};
+    DWORD got = 0;
+    if (!DeviceIoControl(h, kIoctlGetBattery, ask, sizeof ask, answer, sizeof answer, &got, nullptr) || got != sizeof answer) return false;
+    type = answer[2];
+    level = answer[3];
+    return level <= 3;
 }
 
 uint8_t XusbStrength(float value)
@@ -225,10 +388,12 @@ void RumbleBridge::Start(Mode mode, int triggerPercent)
     Set(mode, triggerPercent);
     if (thread_) return;
     stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    thread_ = CreateThread(nullptr, 0, Entry, this, 0, nullptr);
-    if (!thread_ && stop_) {
-        CloseHandle(stop_);
-        stop_ = nullptr;
+    wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    thread_ = stop_ && wake_ ? CreateThread(nullptr, 0, Entry, this, 0, nullptr) : nullptr;
+    if (!thread_) {
+        if (stop_) CloseHandle(stop_);
+        if (wake_) CloseHandle(wake_);
+        stop_ = wake_ = nullptr;
     }
 }
 
@@ -236,18 +401,100 @@ void RumbleBridge::Set(Mode mode, int triggerPercent)
 {
     InterlockedExchange(&mode_, mode);
     InterlockedExchange(&triggerPercent_, triggerPercent < 0 ? 0 : triggerPercent > 100 ? 100 : triggerPercent);
+    if (wake_) SetEvent(wake_);
+}
+
+void RumbleBridge::SetShare(bool mates, bool rivals)
+{
+    InterlockedExchange(&share_, (mates ? 1 : 0) | (rivals ? 2 : 0));
+    // Who plays for which team is looked at right away.
+    InterlockedIncrement(&changes_);
+    if (wake_) SetEvent(wake_);
+}
+
+SharedVibration ShareVibration(const float left[8], const float right[8], const bool off[8], const int side[8], bool mates, bool rivals)
+{
+    SharedVibration out;
+    for (int c = 0; c < 8; c++) {
+        out.left[c] = left[c];
+        out.right[c] = right[c];
+        if (off[c] || (side[c] != 1 && side[c] != 2)) continue;
+        for (int d = 0; d < 8; d++) {
+            if (d == c || off[d] || (side[d] != 1 && side[d] != 2)) continue;
+            if (!(side[d] == side[c] ? mates : rivals)) continue;
+            if (left[d] > out.left[c]) {
+                out.left[c] = left[d];
+                out.shared[c] = true;
+            }
+            if (right[d] > out.right[c]) {
+                out.right[c] = right[d];
+                out.shared[c] = true;
+            }
+        }
+    }
+    return out;
+}
+
+RumbleBridge::Look RumbleBridge::LookOf(const Config& cfg)
+{
+    Look look;
+    look.lightbar = cfg.lightbar;
+    look.lightColour = cfg.lightColour;
+    look.leds = cfg.leds;
+    look.ledBrightness = cfg.ledBrightness;
+    look.radio = cfg.radio;
+    return look;
+}
+
+void RumbleBridge::SetLook(const Look& look)
+{
+    AcquireSRWLockExclusive(&lock_);
+    look_ = look;
+    ReleaseSRWLockExclusive(&lock_);
+    InterlockedIncrement(&changes_);
+    if (wake_) SetEvent(wake_);
+}
+
+void RumbleBridge::SetQuiet(const std::vector<std::wstring>& keys)
+{
+    AcquireSRWLockExclusive(&lock_);
+    quiet_ = keys;
+    ReleaseSRWLockExclusive(&lock_);
+    InterlockedIncrement(&changes_);
+    if (wake_) SetEvent(wake_);
+}
+
+bool RumbleBridge::Pulse(const std::wstring& hidPath, int pulses)
+{
+    if (!thread_ || hidPath.empty() || pulses < 1) return false;
+    bool taken = false;
+    AcquireSRWLockExclusive(&lock_);
+    for (const std::wstring& held : held_)
+        if (SamePath(held, hidPath)) taken = true;
+    if (taken) signs_.push_back({ hidPath, pulses });
+    ReleaseSRWLockExclusive(&lock_);
+    if (taken) {
+        InterlockedIncrement(&changes_);
+        SetEvent(wake_);
+    }
+    return taken;
 }
 
 void RumbleBridge::Stop()
 {
     if (!thread_) return;
     SetEvent(stop_);
-    WaitForSingleObject(thread_, 3000);
+    // Long enough for a PS5 pad on Bluetooth to be let go of, which can take seconds when it has just gone out
+    // of reach (forward.h); without one the thread ends at once.
+    WaitForSingleObject(thread_, 15000);
     CloseHandle(thread_);
     CloseHandle(stop_);
-    thread_ = stop_ = nullptr;
+    CloseHandle(wake_);
+    thread_ = stop_ = wake_ = nullptr;
     AcquireSRWLockExclusive(&lock_);
     status_ = Status();
+    signs_.clear();
+    held_.clear();
     ReleaseSRWLockExclusive(&lock_);
 }
 
@@ -265,6 +512,54 @@ DWORD WINAPI RumbleBridge::Entry(void* self)
     return 0;
 }
 
+namespace {
+
+// Finds out what the pad that has just come onto controller c (0-based) can be told, and opens it for that.
+// radio: PS5 pads on Bluetooth are read here and written into the game, so they can be told as well.
+void Take(Seat& s, int c, bool radio)
+{
+    const std::wstring& path = s.hidPath;
+    s.key = PadKey(path);
+    s.interfacePath = XusbInterfaceOf(path);
+    s.handle = XusbOpen(s.interfacePath);
+    if (s.handle != INVALID_HANDLE_VALUE) {
+        // Whether the pad takes the four-motor command is tried out with one that stops all motors: nothing is
+        // running on a pad that has just been found.
+        s.motors.fourMotors = XusbHasTriggerMotors(s.interfacePath) && XusbVibrate4(s.handle, 0, 0, 0, 0);
+        Log(L"震动: 控制器 %d 的手柄可以震动%s，驱动接口 %s", c + 1, s.motors.fourMotors ? L"，带扳机马达" : L"", s.interfacePath.c_str());
+        return;
+    }
+    if (!s.interfacePath.empty()) {
+        Log(L"震动: 控制器 %d 的驱动接口打不开（错误 %lu）: %s", c + 1, GetLastError(), s.interfacePath.c_str());
+        return;
+    }
+    bool bluetooth = false;
+    if (!Ps5Path(path, bluetooth)) {
+        Log(L"震动: 控制器 %d 的手柄不是 Xbox 类手柄，也不是 PS5 手柄，不能震动（%s）", c + 1, path.c_str());
+        return;
+    }
+    if (bluetooth) {
+        Log(radio ? L"震动: 控制器 %d 是蓝牙连接的 PS5 手柄：由本工具读它、把按键写给游戏，震动和灯光也就能发给它"
+                  : L"震动: 控制器 %d 是蓝牙连接的 PS5 手柄：不震动、不亮灯（「蓝牙完整功能」关着；给它发任何东西，游戏就读不到它了）",
+            c + 1);
+        return;
+    }
+    if (!s.pad.Open(path)) {
+        Log(L"震动: 控制器 %d 的 PS5 手柄打不开（错误 %lu）: %s", c + 1, s.pad.lastError, path.c_str());
+        return;
+    }
+    if (!s.pad.CanSend()) {
+        // On Bluetooth after all, though its path did not say so: it is let go untouched.
+        s.pad.Close();
+        Log(L"震动: 控制器 %d 的 PS5 手柄是蓝牙连接：不震动、不亮灯", c + 1);
+        return;
+    }
+    Log(L"震动: 控制器 %d 是 PS5 手柄（%s，数据线，固件 %04X）：震动和灯光由本工具直接发给它", c + 1,
+        s.pad.Kind() == ds5::DualSenseEdge ? L"DualSense Edge" : L"DualSense", s.pad.Firmware());
+}
+
+} // namespace
+
 void RumbleBridge::Run()
 {
     Log(L"震动: 转发线程启动");
@@ -279,19 +574,49 @@ void RumbleBridge::Run()
     ULONGLONG lastRefresh = 0;
     bool watching = false, saidOff = false;
     int logged = 0, saidMode = -1, saidPercent = -1;
+    // What the window asked for, as far as it has been taken in.
+    LONG seen = -1;
+    Look look;
+    std::vector<std::wstring> quiet;
+    std::vector<std::wstring> held;     // what was last put into held_
+    // The PS5 pads on Bluetooth that are read here and written into the game (forward.h). One is taken on when
+    // the game has it on a controller, and kept from then on - also while it has no controller, and while no
+    // game runs: the pad reports in a way only this program reads until it is switched off and on.
+    std::vector<std::unique_ptr<forward::Radio>> radios;
+
+    // Whose vibration is shared with whom (share_), and the side each controller plays on in the match that is
+    // running: 1 = home, 2 = away, 0 = none, or no match.
+    int saidShare = 0;
+    int side[8] = {};
 
     for (;;) {
         const ULONGLONG now = GetTickCount64();
         const Mode mode = (Mode)mode_;
         const int percent = (int)triggerPercent_;
+        const int share = (int)share_;
         if ((int)mode != saidMode || (mode == Strong && percent != saidPercent)) {
             saidMode = mode;
             saidPercent = percent;
-            if (mode == Strong) Log(L"震动: 加强模式，Xbox One 类手柄的两个扳机马达 = 左马达的 %d%%", percent);
-            else Log(L"震动: 原版模式");
+            if (mode == Strong) Log(L"震动: 加强模式，Xbox One 类手柄的两个扳机马达 = 左马达的 %d%%，PS5 手柄用更脆的震法", percent);
+            else Log(mode == Off ? L"震动: 不震动" : L"震动: 原版模式");
+        }
+        if (share != saidShare) {
+            saidShare = share;
+            Log(L"震动: 共享队友的震动 = %s，共享对手的震动 = %s", (share & 1) ? L"开" : L"关", (share & 2) ? L"开" : L"关");
         }
 
-        if (!watching || now - lastRefresh >= kRefreshMs) {
+        std::vector<Sign> signs;
+        const bool asked = changes_ != seen;
+        if (asked) {
+            AcquireSRWLockExclusive(&lock_);
+            seen = changes_;
+            look = look_;
+            quiet = quiet_;
+            signs.swap(signs_);
+            ReleaseSRWLockExclusive(&lock_);
+        }
+
+        if (!watching || asked || now - lastRefresh >= kRefreshMs) {
             // Who sits where, as the game itself has it.
             lastRefresh = now;
             SettingsData mem;
@@ -299,81 +624,167 @@ void RumbleBridge::Run()
             const bool ready = game.Open() == LiveGame::Ready && game.ReadSettings(mem) && !(mem.flags & F_XINPUT) && game.ReadDevices(devices);
             if (ready != watching) Log(L"震动: %s", ready ? L"开始读取游戏（DirectInput 模式）" : L"停止读取游戏");
             watching = ready;
-            st.bound = st.pads = 0;
+            if (!look.radio && !radios.empty()) {
+                // Switched off: the pads are given back. They are switched off for that, and come back the way
+                // the game reads them.
+                Log(L"震动: 「蓝牙完整功能」关掉了，交还 %d 只手柄", (int)radios.size());
+                for (Seat& s : seat) s.radio = nullptr;
+                for (auto& r : radios) r->Stop(true);
+                radios.clear();
+            }
+            if (look.radio && watching) {
+                for (const LiveGame::GameDevice& d : devices) {
+                    bool bluetooth = false, have = false;
+                    if (d.slot < 0 || !d.connected || !Ps5Path(d.path, bluetooth) || !bluetooth) continue;
+                    for (const auto& r : radios) have = have || SamePath(r->Path(), d.path);
+                    if (!have) radios.emplace_back(new forward::Radio(d.path));
+                }
+            }
+            st.bound = st.lit = st.radios = 0;
             for (int c = 0; c < 8; c++) {
+                Seat& s = seat[c];
                 std::wstring path;
                 if (watching)
                     for (const LiveGame::GameDevice& d : devices)
                         if (d.slot == c && d.connected) path = d.path;
-                if (_wcsicmp(path.c_str(), seat[c].hidPath.c_str()) != 0) {
-                    Release(seat[c]);
-                    seat[c].hidPath = path;
-                    if (!path.empty()) {
-                        seat[c].interfacePath = XusbInterfaceOf(path);
-                        seat[c].handle = XusbOpen(seat[c].interfacePath);
-                        if (seat[c].handle != INVALID_HANDLE_VALUE) {
-                            // Whether the pad takes the four-motor command is tried out with one that stops
-                            // all motors: nothing is running on a pad that has just been found.
-                            seat[c].motors.fourMotors = XusbHasTriggerMotors(seat[c].interfacePath) && XusbVibrate4(seat[c].handle, 0, 0, 0, 0);
-                            Log(L"震动: 控制器 %d 的手柄可以震动%s，驱动接口 %s", c + 1, seat[c].motors.fourMotors ? L"，带扳机马达" : L"",
-                                seat[c].interfacePath.c_str());
-                        } else if (seat[c].interfacePath.empty()) {
-                            Log(L"震动: 控制器 %d 的手柄没有 Xbox 类的驱动接口，不能震动（%s）", c + 1, path.c_str());
-                        } else {
-                            Log(L"震动: 控制器 %d 的驱动接口打不开（错误 %lu）: %s", c + 1, GetLastError(), seat[c].interfacePath.c_str());
-                        }
-                    }
+                if (!SamePath(path, s.hidPath)) {
+                    Release(s);
+                    s.hidPath = path;
+                    if (!path.empty()) Take(s, c, look.radio);
                 }
-                if (!seat[c].hidPath.empty()) st.bound++;
-                if (seat[c].handle != INVALID_HANDLE_VALUE) st.pads++;
+                // What reads a pad on Bluetooth may have begun only now.
+                if (!s.radio && !s.hidPath.empty())
+                    for (const auto& r : radios)
+                        if (SamePath(r->Path(), s.hidPath)) {
+                            s.radio = r.get();
+                            // It has been told nothing for this seat yet.
+                            s.leds = -1;
+                            s.colour = 0xFFFFFFFF;
+                        }
+                if (!s.hidPath.empty()) st.bound++;
+                if (s.Ps5()) st.lit++;
+                if (s.radio && s.radio->Sending()) st.radios++;
+                s.quiet = false;
+                for (const std::wstring& key : quiet)
+                    if (!s.key.empty() && SamePath(key, s.key)) s.quiet = true;
+            }
+            // Who plays for which team is only asked for when a light follows it or vibration is shared, and only
+            // counts while sides are chosen or a match is on: at other times the game holds what was left over.
+            LiveGame::Players players;
+            const bool teams = st.lit && (look.lightbar == Config::BarKit || look.lightbar == Config::BarRadar);
+            const bool havePlayers = watching && (teams || share) && game.ReadPlayers(players) && (players.choosing || players.inMatch);
+            // Vibration is shared during a match, among the controllers that play in it.
+            for (int c = 0; c < 8; c++) side[c] = havePlayers && players.inMatch && players.seat[c].taken ? players.seat[c].side : 0;
+            // What PS5 pads show.
+            if (watching && st.lit) {
+                int radar[2] = {};
+                const bool haveRadar = look.lightbar == Config::BarRadar && game.ReadRadarColours(radar);
+                for (int c = 0; c < 8; c++)
+                    if (seat[c].Ps5()) Show(seat[c], c, look, havePlayers ? &players : nullptr, haveRadar ? radar : nullptr, now);
+            }
+            // The pads that can be given a sign through this thread.
+            std::vector<std::wstring> can;
+            for (const Seat& s : seat)
+                if (s.CanShake()) can.push_back(s.hidPath);
+            if (can != held) {
+                held = can;
+                AcquireSRWLockExclusive(&lock_);
+                held_ = can;
+                ReleaseSRWLockExclusive(&lock_);
             }
         }
 
+        // The signs that were asked for begin now.
+        for (const Sign& sign : signs)
+            for (Seat& s : seat)
+                if (s.CanShake() && SamePath(s.hidPath, sign.path)) {
+                    s.signLeft = 2 * sign.pulses - 1;
+                    s.signUntil = now + kSignMs;
+                }
+        // With the vibration off there is nothing to do round after round - unless a sign is under way, or
+        // something is still running that was started before it was switched off.
+        bool busy = mode != Off;
+        for (const Seat& s : seat) busy = busy || s.signLeft > 0 || s.motors.Running();
+
         LiveGame::Vibration v;
-        if (watching && !game.ReadVibration(v)) watching = false;       // the game went away: the next round finds out
-        if (watching) {
+        if (watching && mode != Off && !game.ReadVibration(v)) watching = false;       // the game went away: the next round finds out
+        if (watching && busy) {
             bool off = false;
-            int triggerPads = 0;
+            int pads = 0, triggerPads = 0;
+            // What every controller gets once the vibration of its team-mates or its opponents is added to its own.
+            const SharedVibration all = ShareVibration(v.left, v.right, v.off, side, (share & 1) != 0, (share & 2) != 0);
             for (int c = 0; c < 8; c++) {
                 Seat& s = seat[c];
                 off = off || v.off[c];
-                if (s.handle == INVALID_HANDLE_VALUE) continue;
-                if (mode == Strong && s.motors.fourMotors) triggerPads++;
-                const PadMotors::Command cmd = s.motors.Next(XusbStrength(v.off[c] ? 0.0f : v.left[c]), XusbStrength(v.off[c] ? 0.0f : v.right[c]),
-                    mode == Strong, percent, now);
+                if (!s.CanShake()) continue;
+                // The game's vibration reaches this pad unless all of it is off, or this pad's is.
+                const bool shaken = mode != Off && !s.quiet;
+                if (shaken) pads++;
+                if (shaken && mode == Strong && s.motors.fourMotors) triggerPads++;
+                uint8_t left = shaken && !v.off[c] ? XusbStrength(all.left[c]) : (uint8_t)0;
+                uint8_t right = shaken && !v.off[c] ? XusbStrength(all.right[c]) : (uint8_t)0;
+                // A sign lies over whatever the game wants.
+                while (s.signLeft > 0 && now >= s.signUntil) {
+                    s.signLeft--;
+                    s.signUntil += kSignMs;
+                }
+                if (s.signLeft % 2 == 1) {
+                    left = std::max(left, kSignStrength);
+                    right = std::max(right, kSignStrength);
+                }
+                const PadMotors::Command cmd = s.motors.Next(left, right, mode == Strong, percent, now);
                 if (cmd.cutNow) Log(L"震动: 控制器 %d 的震动持续超过 %llu 毫秒，已强制停止", c + 1, kStuckMs);
                 if (cmd.kind == PadMotors::Command::None) continue;
 
                 bool four = cmd.kind == PadMotors::Command::Four;
-                bool ok = four ? XusbVibrate4(s.handle, cmd.left, cmd.right, cmd.trigger, cmd.trigger) : XusbVibrate(s.handle, cmd.left, cmd.right);
-                if (!ok && four) {
-                    // The driver does not take the command after all: the two main motors at least.
-                    Log(L"震动: 控制器 %d 的四马达命令被驱动拒绝（错误 %lu），这只手柄改用两个主马达的命令", c + 1, GetLastError());
-                    s.motors.GiveUpFourMotors();
-                    four = false;
-                    ok = XusbVibrate(s.handle, s.motors.left, s.motors.right);
+                bool ok;
+                const bool ps5 = s.Ps5();
+                if (s.radio && s.radio->Sending()) {
+                    // On Bluetooth: the pad's own thread sends it.
+                    s.radio->Vibrate(cmd.left, cmd.right, mode == Strong);
+                    ok = true;
+                } else if (ps5) {
+                    // The harder way of shaking is the PS5 pad's "strong".
+                    s.pad.crisp = mode == Strong;
+                    ok = s.pad.Vibrate(cmd.left, cmd.right);
+                } else {
+                    ok = four ? XusbVibrate4(s.handle, cmd.left, cmd.right, cmd.trigger, cmd.trigger) : XusbVibrate(s.handle, cmd.left, cmd.right);
+                    if (!ok && four) {
+                        // The driver does not take the command after all: the two main motors at least.
+                        Log(L"震动: 控制器 %d 的四马达命令被驱动拒绝（错误 %lu），这只手柄改用两个主马达的命令", c + 1, GetLastError());
+                        s.motors.GiveUpFourMotors();
+                        four = false;
+                        ok = XusbVibrate(s.handle, s.motors.left, s.motors.right);
+                    }
                 }
                 if (!cmd.changed) continue;     // a repetition that keeps the vibration alive
+                const DWORD error = s.radio ? 0 : ps5 ? s.pad.lastError : GetLastError();
                 const bool on = s.motors.Running();
                 if (on && logged < kLoggedStarts) {
                     logged++;
                     const std::wstring sentAs = four ? Fmt(L"四马达命令 左 %u%% 右 %u%% 扳机 %u%%", (unsigned)cmd.left, (unsigned)cmd.right, (unsigned)cmd.trigger)
-                                                     : Fmt(L"发送 %u/%u", (unsigned)s.motors.left, (unsigned)s.motors.right);
-                    Log(L"震动: 控制器 %d 左 %.2f 右 %.2f（%s%s）%s", c + 1, v.left[c], v.right[c], sentAs.c_str(), ok ? L"" : L"，驱动拒绝",
+                                              : ps5 ? Fmt(L"PS5 手柄 %u/%u，%s", (unsigned)s.motors.left, (unsigned)s.motors.right, mode == Strong ? L"更脆的震法" : L"标准震法")
+                                                    : Fmt(L"发送 %u/%u", (unsigned)s.motors.left, (unsigned)s.motors.right);
+                    Log(L"震动: 控制器 %d 左 %.2f 右 %.2f（%s%s）%s%s%s", c + 1, all.left[c], all.right[c], sentAs.c_str(), ok ? L"" : L"，没有发出去",
+                        all.shared[c] ? L"，别的控制器分来的" : L"", s.signLeft > 0 ? L"，给玩家的信号" : L"",
                         logged == kLoggedStarts ? L" —— 本次运行不再逐条记录" : L"");
                 }
-                if (!ok && !on) Log(L"震动: 控制器 %d 的停止命令被驱动拒绝（错误 %lu）", c + 1, GetLastError());
+                if (!ok && !on) Log(L"震动: 控制器 %d 的停止命令没有发出去（错误 %lu）", c + 1, error);
                 st.commands++;
             }
-            if (off != saidOff) {
+            if (mode != Off && off != saidOff) {
                 saidOff = off;
                 Log(L"震动: 游戏内的「手柄振动」选项是%s的", off ? L"关" : L"开");
             }
-            st.gameOff = off;
+            st.gameOff = mode != Off && off;
+            st.pads = pads;
             st.triggerPads = triggerPads;
         } else {
-            for (Seat& s : seat) Release(s);
-            st.bound = st.pads = st.triggerPads = 0;
+            if (!watching) {
+                for (Seat& s : seat) Release(s);
+                st.bound = st.lit = st.radios = 0;
+            }
+            st.pads = st.triggerPads = 0;
             st.gameOff = false;
         }
         st.watching = watching;
@@ -381,20 +792,25 @@ void RumbleBridge::Run()
         status_ = st;
         ReleaseSRWLockExclusive(&lock_);
 
-        // Short rounds while a game is being read, long ones while waiting for one.
+        // Short rounds while there is something to shake, long ones otherwise. The window wakes the thread when
+        // it asks for something.
         DWORD wait;
-        if (watching && timer) {
+        if (watching && busy && timer) {
             LARGE_INTEGER due;
             due.QuadPart = -(LONGLONG)kPollMs * 10000;
             SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
-            HANDLE both[2] = { stop_, timer };
-            wait = WaitForMultipleObjects(2, both, FALSE, 1000);
+            HANDLE any[3] = { stop_, wake_, timer };
+            wait = WaitForMultipleObjects(3, any, FALSE, 1000);
         } else {
-            wait = WaitForSingleObject(stop_, watching ? kPollMs : 1000);
+            HANDLE any[2] = { stop_, wake_ };
+            wait = WaitForMultipleObjects(2, any, FALSE, !watching ? 1000 : busy ? kPollMs : kIdleMs);
         }
         if (wait == WAIT_OBJECT_0) break;
     }
     for (Seat& s : seat) Release(s);
+    // The pads on Bluetooth are given back: switched off, so that they come back the way the game reads them.
+    for (auto& r : radios) r->Stop(true);
+    radios.clear();
     if (timer) CloseHandle(timer);
     Log(L"震动: 转发线程结束，共发送 %llu 条命令", st.commands);
 }

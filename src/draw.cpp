@@ -179,6 +179,25 @@ void Canvas::Person(float cx, float cy, Color c)
     g_.FillPie(&brush, (cx - 4.4f) * k_, (cy + 0.4f) * k_, 8.8f * k_, 9.6f * k_, 180.0f, 180.0f);
 }
 
+void Canvas::Cell(float x, float cy, float fill, Color c)
+{
+    Gdiplus::GraphicsPath p;
+    RoundPath(p, x * k_, (cy - 5) * k_, 18 * k_, 10 * k_, 2.5f * k_);
+    Gdiplus::Pen pen(c, 1.3f * k_);
+    g_.DrawPath(&pen, &p);
+    Fill(x + 18.6f, cy - 2, 2, 4, 1, c);        // the knob at its end
+    if (fill > 0) Fill(x + 2, cy - 3, std::max(2.5f, 14 * std::min(fill, 1.0f)), 6, 1, c);
+}
+
+void Canvas::Bolt(float cx, float cy, Color c)
+{
+    static const float kShape[6][2] = { { 1.6f, -5.2f }, { -3.2f, 0.9f }, { -0.4f, 0.9f }, { -1.6f, 5.2f }, { 3.2f, -0.9f }, { 0.4f, -0.9f } };
+    Gdiplus::PointF pts[6];
+    for (int i = 0; i < 6; i++) pts[i] = Gdiplus::PointF((cx + kShape[i][0]) * k_, (cy + kShape[i][1]) * k_);
+    Gdiplus::SolidBrush brush(c);
+    g_.FillPolygon(&brush, pts, 6);
+}
+
 void Canvas::Icon(HICON icon, float x, float y, float size)
 {
     if (!icon) return;

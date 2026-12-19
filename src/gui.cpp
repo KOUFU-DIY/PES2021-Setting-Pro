@@ -4,10 +4,13 @@
 #include "app.h"
 #include "diag.h"
 #include "draw.h"
+#include "ds5.h"
+#include "forward.h"
 #include "help.h"
 #include "log.h"
 #include "mapping.h"
 #include "options.h"
+#include "padwin.h"
 #include "playerwin.h"
 #include "release.h"
 #include "rumble.h"
@@ -49,6 +52,7 @@ const Rc kKeys = { 228, 272, 64, 34 };          // the buttons of the selected c
 const Rc kVibLabel = { 296, 272, 44, 34 }, kVib = { 348, 274, 200, 30 };
 Rc VibRect(int i) { return { kVib.x + 2 + i * 66, kVib.y + 2, 64, kVib.h - 4 }; }
 const Rc kKbd = { 12, 316, 200, 28 };           // switch and its label
+const Rc kPads = { 320, 314, 110, 32 };         // what is known about the pads and what is set for them, in a window of its own
 const Rc kHelp = { 438, 314, 110, 32 };         // what can be asked for on a pad, in a window of its own
 // The ways into what else can be set, each in a window of its own and each saying what is inside: the game's
 // settings file (display, keyboard, audio, online), the game's own system settings, the players' personal data.
@@ -57,14 +61,15 @@ const Rc kGameCard = { 12, 408, 536, 50 }, kApply = { 330, 416, 72, 34 }, kAutoA
 const Rc kStatus = { 14, 464, 532, 38 };
 const Rc kFooter = { 14, 502, 532, 18 };        // the program's version at its right end, a link
 Rc RowRect(int n) { return { 18, 14.0f + (n - 1) * 30, 524, 28 }; }
-// In a row: where the player stands that the controller has chosen in the game, and where the state of the pad
-// stands, which for a pad in use is what is held on it.
-const float kPlayerX = 226, kStateX = 410, kStateEnd = 540;
+// In a row, after the pad's name and how it is connected: where the player stands that the controller has chosen
+// in the game; the dot and the words for the state of the pad, which for a pad in use is what is held on it; and
+// at the right end the pad's battery, when it tells.
+const float kPlayerX = 214, kStateDot = 380, kStateX = 392, kStateEnd = 540;
 
 
 // Things that can be pointed at. 1..8 are the controller rows.
 enum {
-    E_NONE = 0, E_UPDATE = 20, E_UP, E_DOWN, E_KBD, E_APPLY, E_AUTOAPPLY, E_VERSION, E_KEYS, E_HELP,
+    E_NONE = 0, E_UPDATE = 20, E_UP, E_DOWN, E_KBD, E_APPLY, E_AUTOAPPLY, E_VERSION, E_KEYS, E_HELP, E_PADS,
     E_VIB_OFF = 30, E_VIB_GAME, E_VIB_STRONG,       // in the order of Config::Vibration
     E_SETTINGS = 40, E_SYSTEM, E_PLAYERS,           // in the order of EntryRect
 };
@@ -160,11 +165,16 @@ struct App {
     };
     std::vector<Press> presses;         // what is held on the pads right now
     bool holdShown = false;             // the window shows how far a press is that can become a long one
+    // A pad that is being shaken as a sign to its player while the vibration thread does not hold it (no game
+    // is read): an Xbox-type pad through its driver interface, a PS5 pad on a cable through reports of its own.
     struct Buzz {
-        HANDLE pad;                 // driver interface of a pad that is being shaken as a sign to its player
+        HANDLE pad;                 // the driver interface; INVALID_HANDLE_VALUE for a PS5 pad
+        ds5::Pad* ps5;              // ... which is this one, null otherwise
         int steps;                  // on and off, this many more times
+        std::wstring path;          // which pad
     };
     std::vector<Buzz> buzzing;
+    std::vector<std::wstring> lowSaid;  // pads (by device path) whose low battery the status line has told of
 };
 App* g = nullptr;
 
@@ -205,14 +215,26 @@ void SetStatus(const std::wstring& text)
     Repaint();
 }
 
-// "Controller (Xbox One For Windows) #2" -> "Xbox One #2"
+// "Controller (Xbox One For Windows) #2" -> "Xbox One #2", "DualSense Wireless Controller #2" -> "DualSense #2"
 std::wstring ShortName(const std::wstring& name)
 {
+    static const wchar_t kSony[] = L" Wireless Controller";
+    const size_t sony = name.find(kSony);
+    if (name.compare(0, 9, L"DualSense") == 0 && sony != std::wstring::npos) return name.substr(0, sony) + name.substr(sony + wcslen(kSony));
     static const wchar_t kHead[] = L"Controller (", kTail[] = L" For Windows)";
     size_t head = name.find(kHead), tail = name.find(kTail);
     if (head != 0 || tail == std::wstring::npos) return name;
     const size_t start = wcslen(kHead);
     return name.substr(start, tail - start) + name.substr(tail + wcslen(kTail));
+}
+
+// The pads for whatever is settled with the running game about its controllers, and for the record of who sits
+// where: the connected ones, and the PS5 pads on Bluetooth that are switched off. To this window and to the
+// seating those are not connected - but the game holds on to them all the same, and DirectInput goes on numbering
+// them with the others (PadInput::ForGame).
+std::vector<PadDevice> GamePads()
+{
+    return g->input.ForGame();
 }
 
 // Connected pads that could sit somewhere but do not - leaving out those that wait for their player to press something.
@@ -323,7 +345,7 @@ void UpdateGame()
                 detail = L"XInput 模式，重启游戏后生效";
                 dot = DotWarn;
             } else {
-                const bool synced = g->live.InSync(g->cur, g->input.Devices());
+                const bool synced = g->live.InSync(g->cur, GamePads());
                 detail = synced ? L"已同步" : L"有改动未应用";
                 dot = synced ? DotOk : DotWarn;
                 canApply = true;
@@ -414,7 +436,8 @@ std::vector<KeyCap> HeldOn(int n)
     const PadDevice* d = g->input.Find(g->cur.hid[n].guid);
     PadState state;
     if (!d || !d->active || !g->input.Last(d->instance, state)) return {};
-    return KeyCaps(HeldIn(g->cur.hid[n].rule, state, d->hasAxis), d->hasAxis);
+    // A PlayStation pad's keys under the names that are printed on it.
+    return KeyCaps(HeldIn(g->cur.hid[n].rule, state, d->hasAxis), d->hasAxis, d->playStation);
 }
 
 bool SameCaps(const std::vector<KeyCap>& a, const std::vector<KeyCap>& b)
@@ -460,12 +483,12 @@ void RefreshList(bool full)
 void Commit(const SettingsData& next, const std::wstring& what, bool keepVacant, bool automatic, bool rematch = false)
 {
     CommitResult c = CommitSettings(g->path, g->cur, next, !g->backupDone, g->cfg.live && !g->customPath,
-        rematch ? LiveGame::Full : automatic ? LiveGame::LightOnly : LiveGame::Auto, g->live, g->roster, g->input.Devices(), g->cfg);
+        rematch ? LiveGame::Full : automatic ? LiveGame::LightOnly : LiveGame::Auto, g->live, g->roster, GamePads(), g->cfg);
     if (c.ok) {
         if (c.written) g->backupDone = true;
         g->cur = next;
         g->fileTime = FileWriteTime(g->path);
-        g->seats.Remember(g->cur, g->input.Devices(), keepVacant);
+        g->seats.Remember(g->cur, GamePads(), keepVacant);
         g->seats.Save();
         SetStatus(what + c.message);
     } else {
@@ -527,7 +550,9 @@ void FollowSeats()
     SettingsData next = g->cur;
     std::vector<std::wstring> waiting;
     for (const App::Waiting& w : g->bench) waiting.push_back(w.path);
-    if (g->seats.Reconcile(next, g->input.Devices(), &waiting)) Commit(next, L"同型号手柄的编号变了，已按原来的座位调整。", true, true);
+    // (With the pads that are switched off: they do not count as connected, but DirectInput goes on numbering
+    // them with the others, so their GUIDs move like everybody's and their seats have to follow.)
+    if (g->seats.Reconcile(next, GamePads(), &waiting)) Commit(next, L"同型号手柄的编号变了，已按原来的座位调整。", true, true);
 }
 
 // Brings the running game in line when it does not hold what it should - as far as that is possible without
@@ -539,7 +564,8 @@ void SyncGame(const wchar_t* why, bool retry)
     if (g->live.Open() != LiveGame::Ready) return;
     SettingsData mem;
     if (!g->live.ReadSettings(mem) || (mem.flags & F_XINPUT)) return;
-    if (g->live.InSync(g->cur, g->input.Devices())) {
+    const std::vector<PadDevice> pads = GamePads();
+    if (g->live.InSync(g->cur, pads)) {
         g->syncTried.clear();
         return;
     }
@@ -551,9 +577,9 @@ void SyncGame(const wchar_t* why, bool retry)
     g->syncTried = situation;
     Log(L"自动应用（%s）: 游戏里的手柄表与设置不一致", why);
     const ULONGLONG start = GetTickCount64();
-    LiveGame::ApplyResult r = g->live.Apply(g->cur, LiveGame::LightOnly, g->input.Devices());
-    std::wstring message = DescribeLive(r, g->cur, g->input.Devices(), g->roster, g->cfg);
-    LogLive(r, GetTickCount64() - start, message, g->live, g->cur, g->input.Devices());
+    LiveGame::ApplyResult r = g->live.Apply(g->cur, LiveGame::LightOnly, pads);
+    std::wstring message = DescribeLive(r, g->cur, pads, g->roster, g->cfg);
+    LogLive(r, GetTickCount64() - start, message, g->live, g->cur, pads);
     if (r.retryLater) g->syncTried.clear();     // the game's pads were changing just then: the next tick tries again
     else if (!message.empty()) SetStatus(message);
     UpdateGame();
@@ -571,18 +597,44 @@ bool SeatNewPads()
 }
 
 void TidyBench();
+std::wstring PadName(const PadDevice& d);
+
+// Asks the pads that tell about their battery - those that were not asked for a minute, or all of them - and
+// says so in the status line when one has run low: once every time it does.
+void WatchBatteries(bool all)
+{
+    if (!g->input.ReadBatteries(all)) return;
+    for (const PadDevice& d : g->input.Devices()) {
+        if (d.ignored || d.path.empty()) continue;
+        size_t said = g->lowSaid.size();
+        for (size_t i = 0; i < g->lowSaid.size(); i++)
+            if (SamePadPath(g->lowSaid[i], d.path)) said = i;
+        if (!d.battery.Low()) {
+            if (said < g->lowSaid.size()) g->lowSaid.erase(g->lowSaid.begin() + said);      // charged again: the next time counts anew
+            continue;
+        }
+        if (said < g->lowSaid.size()) continue;
+        g->lowSaid.push_back(d.path);
+        int seat = 0;
+        for (int n = 1; n <= 8; n++)
+            if (GuidEq(g->cur.hid[n].guid, d.instance)) seat = n;
+        SetStatus(seat ? Fmt(L"控制器 %d 的手柄（%s）电量低。", seat, PadName(d).c_str()) : L"「" + PadName(d) + L"」电量低。");
+    }
+    Repaint();
+}
 
 void Reenumerate()
 {
     g->input.Refresh(g->cfg);
     for (const PadDevice& d : g->input.Devices()) g->roster.Seen(d);
     g->roster.Save();
+    WatchBatteries(false);      // those of the pads that are new
     RefreshList(true);
     LogDevicesIfChanged();
     FollowSeats();
     // Who sits where is kept by device path. A pad that came back as a new device instance takes its controller
     // over without the settings changing, so the record is brought up to date here and not only after a write.
-    g->seats.Remember(g->cur, g->input.Devices(), true);
+    g->seats.Remember(g->cur, GamePads(), true);
     g->seats.Save();
     TidyBench();
     if (SeatNewPads()) return;
@@ -600,7 +652,7 @@ void LoadFile(bool first)
         g->cur = s;
         SetStatus(first ? L"就绪。" : L"设置文件被其他程序修改过，已重新读取。");
         if (!first) {
-            g->seats.Remember(g->cur, g->input.Devices(), true);
+            g->seats.Remember(g->cur, GamePads(), true);
             g->seats.Save();
         }
     } else if (first) {
@@ -615,7 +667,7 @@ void LoadFile(bool first)
     if (res == LoadResult::Ok && (g->cur.flags & F_XINPUT)) {
         SettingsData next = g->cur;
         next.flags &= ~(uint32_t)F_XINPUT;
-        CommitResult c = CommitSettings(g->path, g->cur, next, !g->backupDone, false, LiveGame::Auto, g->live, g->roster, g->input.Devices(), g->cfg);
+        CommitResult c = CommitSettings(g->path, g->cur, next, !g->backupDone, false, LiveGame::Auto, g->live, g->roster, GamePads(), g->cfg);
         if (c.ok) {
             if (c.written) g->backupDone = true;
             g->cur = next;
@@ -631,24 +683,30 @@ void ApplyNow()
 {
     // Something is not applied yet: get it across the least disturbing way. Everything is in line already:
     // the button then means "match all pads again", the remedy when a pad does not respond in the game.
-    const bool synced = g->live.Open() == LiveGame::Ready && g->live.InSync(g->cur, g->input.Devices());
+    const std::vector<PadDevice> pads = GamePads();
+    const bool synced = g->live.Open() == LiveGame::Ready && g->live.InSync(g->cur, pads);
     Log(L"应用: %s", synced ? L"已经一致，让游戏重新匹配所有手柄" : L"有改动未应用");
     const ULONGLONG start = GetTickCount64();
-    LiveGame::ApplyResult r = g->live.Apply(g->cur, synced ? LiveGame::Full : LiveGame::Auto, g->input.Devices());
-    std::wstring message = DescribeLive(r, g->cur, g->input.Devices(), g->roster, g->cfg);
-    LogLive(r, GetTickCount64() - start, message, g->live, g->cur, g->input.Devices());
+    LiveGame::ApplyResult r = g->live.Apply(g->cur, synced ? LiveGame::Full : LiveGame::Auto, pads);
+    std::wstring message = DescribeLive(r, g->cur, pads, g->roster, g->cfg);
+    LogLive(r, GetTickCount64() - start, message, g->live, g->cur, pads);
     SetStatus(message.empty() ? L"游戏没有在运行，改动会在下次启动游戏时生效。" : message);
     UpdateGame();
 }
 
-// Starts, stops or re-tunes the vibration forwarding to what the option says.
+// Starts or re-tunes the thread that forwards the vibration and looks after what PS5 pads show, to what the
+// options say. It also runs with the vibration off: the lights are its business as well.
 void ApplyVibration()
 {
-    if (g->customPath || g->cfg.vibration == Config::VibrationOff) {
+    if (g->customPath) {
         g->rumble.Stop();
         return;
     }
-    g->rumble.Start(g->cfg.vibration == Config::VibrationStrong ? RumbleBridge::Strong : RumbleBridge::Game, g->cfg.triggerPercent);
+    g->rumble.SetLook(RumbleBridge::LookOf(g->cfg));
+    g->rumble.SetQuiet(g->cfg.quietPads);
+    g->rumble.SetShare(g->cfg.shareMates, g->cfg.shareRivals);
+    g->rumble.Start(g->cfg.vibration == Config::VibrationOff ? RumbleBridge::Off :
+        g->cfg.vibration == Config::VibrationStrong ? RumbleBridge::Strong : RumbleBridge::Game, g->cfg.triggerPercent);
 }
 
 // ---------------------------------------------------------------- the windows for the other settings (options.h)
@@ -659,7 +717,7 @@ bool EditSettings(const std::function<void(SettingsData&)>& change)
 {
     SettingsData next = g->cur;
     change(next);
-    CommitResult c = CommitSettings(g->path, g->cur, next, !g->backupDone, false, LiveGame::Auto, g->live, g->roster, g->input.Devices(), g->cfg);
+    CommitResult c = CommitSettings(g->path, g->cur, next, !g->backupDone, false, LiveGame::Auto, g->live, g->roster, GamePads(), g->cfg);
     if (!c.ok) {
         SetStatus(c.message);
         return false;
@@ -669,7 +727,7 @@ bool EditSettings(const std::function<void(SettingsData&)>& change)
     g->fileTime = FileWriteTime(g->path);
     // A pad keeps the buttons it was given, also the next time it is seated: they go on record with its seat (which
     // is what counts for pads of a model with several pads) and under its GUID.
-    g->seats.Remember(g->cur, g->input.Devices(), true);
+    g->seats.Remember(g->cur, GamePads(), true);
     g->seats.Save();
     for (int n = 1; n <= 8; n++) g->roster.RememberRules(g->cur.hid[n].guid, g->cur.hid[n].rule);
     g->roster.Save();
@@ -733,6 +791,18 @@ void ShowSystem()
     ShowSystemSettings(host);
 }
 
+// Whether somebody plays on controller n (1..8) in the game, as far as it is worth showing. The game goes on
+// keeping a player for a controller that stands in the middle after its pad has gone: nobody plays there. So a
+// controller's player is shown wherever it stands while a pad is connected to it; without a pad only when it is
+// on a side - the keyboard's player, or one whose pad dropped out of a match.
+bool Played(int n)
+{
+    const LiveGame::Players::Seat& seat = g->players.seat[n - 1];
+    if (!seat.taken) return false;
+    if (seat.side == 1 || seat.side == 2) return true;
+    return !GuidIsNull(g->cur.hid[n].guid) && g->slotLabel[n - 1].attached;
+}
+
 // The players' personal data, in a window that stays open beside this one as well.
 void ShowPlayers()
 {
@@ -745,11 +815,67 @@ void ShowPlayers()
     host.settingsFile = g->path;
     // Who plays with which set is what the list of controllers shows: the same is marked in that window.
     host.inUse = [](int sets[8]) {
-        for (int c = 0; c < 8; c++) sets[c] = g->players.seat[c].taken ? g->players.seat[c].data : -1;
+        for (int c = 0; c < 8; c++) sets[c] = Played(c + 1) ? g->players.seat[c].data : -1;
     };
     // It opens on the player of the controller that is selected here, when that one plays.
-    if (g->selected && g->players.seat[g->selected - 1].taken) host.first = g->players.seat[g->selected - 1].data;
+    if (g->selected && Played(g->selected)) host.first = g->players.seat[g->selected - 1].data;
     ShowPlayerData(host);
+}
+
+std::wstring PadName(const PadDevice& d);
+void ShakePad(const std::wstring& path, int pulses);
+
+// Every connected pad as the pads window shows it: in the order of the controllers, those without one last.
+std::vector<PadRow> PadRows()
+{
+    std::vector<PadRow> rows;
+    for (const PadDevice& d : g->input.Devices()) {
+        if (d.ignored) continue;
+        PadRow r;
+        r.path = d.path;
+        r.key = !d.port.empty() ? d.port : PathToInstanceId(d.path);    // what PadKey makes of the path
+        r.name = PadName(d);
+        r.vid = d.vid;
+        r.pid = d.pid;
+        r.link = d.link;
+        r.playStation = d.playStation;
+        r.xbox = d.xbox;
+        r.triggerMotors = d.triggerMotors;
+        r.battery = d.battery;
+        r.firmware = d.firmware;
+        forward::Info radio;
+        if (d.playStation && d.link == PadLink::Bluetooth && forward::Lookup(d.path, radio)) {
+            r.forwarded = radio.sending;
+            // While it works there is nothing to say.
+            r.radioNote = radio.state == forward::Info::Forwarding ? L"" : forward::StateText(radio);
+            r.radioTrouble = radio.state == forward::Info::Unknown || radio.state == forward::Info::NoAccess || radio.state == forward::Info::Failed;
+        }
+        for (int n = 1; n <= 8; n++)
+            if (GuidEq(g->cur.hid[n].guid, d.instance)) r.seat = n;
+        rows.push_back(r);
+    }
+    std::stable_sort(rows.begin(), rows.end(), [](const PadRow& a, const PadRow& b) { return (a.seat ? a.seat : 9) < (b.seat ? b.seat : 9); });
+    return rows;
+}
+
+// What is known about the pads and what is set for them, in a window that stays open beside this one.
+void ShowPadsWindow()
+{
+    PadsHost host;
+    host.inst = g->inst;
+    host.owner = g->hwnd;
+    host.dark = g->dark;
+    host.fontFamily = g->fontFamily;
+    host.cfg = &g->cfg;
+    host.pads = PadRows;
+    host.changed = []() {
+        g->cfg.Save();
+        ApplyVibration();
+        UpdateGame();
+        Repaint();
+    };
+    host.shake = [](const std::wstring& path) { ShakePad(path, 1); };
+    ShowPads(host);
 }
 
 void StartReleaseCheck(bool asked);
@@ -763,6 +889,7 @@ void Activate(int id)
         { E_KBD, L"开关:1号控制器留空" }, { E_AUTOAPPLY, L"开关:自动应用" },
         { E_VIB_OFF, L"震动:不震动" }, { E_VIB_GAME, L"震动:原版" }, { E_VIB_STRONG, L"震动:加强" }, { E_VERSION, L"版本" },
         { E_KEYS, L"按键" }, { E_SETTINGS, L"游戏设置" }, { E_SYSTEM, L"系统设置" }, { E_PLAYERS, L"玩家资料" }, { E_HELP, L"快捷键" },
+        { E_PADS, L"手柄" },
     };
     for (const auto& n : kNames)
         if (n.id == id) Log(L"点击: %s（选中的位置=%d）", n.name, g->selected);
@@ -776,6 +903,7 @@ void Activate(int id)
     case E_SETTINGS: ShowOptions(false); break;
     case E_SYSTEM: ShowSystem(); break;
     case E_PLAYERS: ShowPlayers(); break;
+    case E_PADS: ShowPadsWindow(); break;
     case E_HELP: {
         HelpHost host;
         host.inst = g->inst;
@@ -884,13 +1012,13 @@ void DrawPlayer(Canvas& c, const Rc& r, const LiveGame::Players& players, int co
     const LiveGame::Players::Seat& seat = players.seat[controller];
     const bool chosen = seat.data >= 0;
     const std::wstring name = chosen ? seat.name : L"未选玩家";
-    const float w = std::min(112.0f, c.TextWidth(name, false, 8.5f) + 34);
+    const float w = std::min(100.0f, c.TextWidth(name, false, 8.5f) + 34);
     c.Fill(kPlayerX, r.y + 4, w, 20, 10, onColour ? t.card : t.badge);
     c.Person(kPlayerX + 12, r.y + 14, t.sub);
     c.Text(name, kPlayerX + 20, r.y + 4, w - 24, 20, chosen ? t.text : t.mute, Canvas::Left, false, 8.5f);
 
-    float x = kPlayerX + w + 10;
-    const float end = 398 - 8;      // where the dot of the pad's state stands
+    float x = kPlayerX + w + 9;
+    const float end = kStateDot - 8;        // where the dot of the pad's state stands
     if (seat.side != 1 && seat.side != 2) {
         c.Text(L"未选边", x, r.y, end - x, r.h, t.mute, Canvas::Left, false, 8.5f);
         return;
@@ -939,27 +1067,44 @@ void PaintMain(HDC dc)
             c.Text(number, 28, r.y + 3, 22, 22, t.mute, Canvas::Center, false, 8.5f);
         }
 
-        // Who plays on this controller in the game - also on one without a pad: the keyboard is a player too.
-        const bool played = g->players.seat[n - 1].taken;
+        // Who plays on this controller in the game - also on one without a pad when it is on a side: the keyboard
+        // is a player too.
+        const bool played = Played(n);
         if (played) DrawPlayer(c, r, g->players, n - 1, live || selected);
-        const float nameWidth = played ? kPlayerX - 6 - 62 : 320;
+        const float nameEnd = played ? kPlayerX - 6 : kStateDot - 10;       // where the name has to end
 
         if (empty) {
-            if (n == 1 && g->cfg.keyboardFirst) c.Text(L"留空 · 键盘玩家", 62, r.y, nameWidth, r.h, t.mute);
-            else c.Text(g->bench.empty() ? L"空" : L"空 · 按键入座", 410, r.y, 130, r.h, t.mute);
+            if (n == 1 && g->cfg.keyboardFirst) c.Text(L"留空 · 键盘玩家", 62, r.y, nameEnd - 62, r.h, t.mute);
+            else c.Text(g->bench.empty() ? L"空" : L"空 · 按键入座", kStateX, r.y, kStateEnd - kStateX, r.h, t.mute);
             continue;
         }
-        c.Text(ShortName(label.name), 62, r.y, nameWidth, r.h, live ? t.liveText : away ? t.sub : t.text);
+        const PadDevice* pad = on ? g->input.Find(g->cur.hid[n].guid) : nullptr;
+        // The colour this controller's cursor has in the game: a short line under its number.
+        if (on) {
+            const uint32_t rgb = kCursorColours[n - 1];
+            c.Fill(32, r.y + 21, 14, 2.4f, 1.2f, Gdiplus::Color(255, (BYTE)(rgb >> 16), (BYTE)(rgb >> 8), (BYTE)rgb));
+        }
+        // The pad's name and, after it, how it is connected.
+        const std::wstring name = ShortName(label.name);
+        const wchar_t* link = pad ? LinkName(pad->link) : L"";
+        const float tag = *link ? c.TextWidth(link, false, 7.5f) + 11 + 6 : 0;
+        // (Text is drawn with some room at both ends, which the measured width does not have.)
+        const float nameWidth = std::min(c.TextWidth(name) + 10, nameEnd - 62 - tag);
+        c.Text(name, 62, r.y, nameWidth, r.h, live ? t.liveText : away ? t.sub : t.text);
+        if (*link) DrawPadTag(c, 62 + nameWidth, r.y + 14, link, pad->link == PadLink::Bluetooth ? t.text : t.sub);
+        // Its battery at the right end, when the pad tells; the state ends before that.
+        const float stateEnd = pad && pad->battery.kind != PadBattery::None ? DrawPadBattery(c, kStateEnd - 2, r.y + 14, pad->battery) - 6 : kStateEnd;
+
         const std::vector<KeyCap>& keys = g->slotKeys[n - 1];
         if (live && !keys.empty()) {
             // What is held, a key cap each: filled for a function of the game, hollow for a control that no
             // function uses. What does not fit is counted at the end.
-            c.Dot(398, r.y + 14, 4, t.live);
+            c.Dot(kStateDot, r.y + 14, 4, t.live);
             float x = kStateX;
             for (size_t i = 0; i < keys.size(); i++) {
                 const float w = std::max(20.0f, c.TextWidth(keys[i].text, !keys[i].free, 8) + 12);
                 // Room for the count is kept free, except by the last one.
-                if (x + w > (i + 1 == keys.size() ? kStateEnd : kStateEnd - 22)) {
+                if (x + w > (i + 1 == keys.size() ? stateEnd : stateEnd - 22)) {
                     c.Text(Fmt(L"+%d", (int)(keys.size() - i)), x, r.y, 30, r.h, t.liveText, Canvas::Left, true, 8);
                     break;
                 }
@@ -974,17 +1119,16 @@ void PaintMain(HDC dc)
             }
         } else if (live) {
             // Something is away from rest, but not far enough to count as held.
-            c.Dot(398, r.y + 14, 4, t.live);
-            c.Text(L"有输入", kStateX, r.y, 130, r.h, t.liveText);
+            c.Dot(kStateDot, r.y + 14, 4, t.live);
+            c.Text(L"有输入", kStateX, r.y, stateEnd - kStateX, r.h, t.liveText);
         } else if (on) {
-            c.Dot(398, r.y + 14, 4, t.sub);
-            c.Text(label.ignored ? L"已连接（虚拟）" : L"已连接", kStateX, r.y, 130, r.h, t.sub);
+            c.Dot(kStateDot, r.y + 14, 4, t.sub);
+            c.Text(label.ignored ? L"已连接（虚拟）" : L"已连接", kStateX, r.y, stateEnd - kStateX, r.h, t.sub);
         } else {
-            c.Dot(398, r.y + 14, 3.6f, t.mute, true);
-            c.Text(L"已断开，位置保留", kStateX, r.y, 130, r.h, t.mute);
+            c.Dot(kStateDot, r.y + 14, 3.6f, t.mute, true);
+            c.Text(L"已断开，位置保留", kStateX, r.y, stateEnd - kStateX, r.h, t.mute);
         }
         // A long press that is under way on this pad: a line along the bottom of its row fills up until it takes effect.
-        const PadDevice* pad = on ? g->input.Find(g->cur.hid[n].guid) : nullptr;
         if (const App::Press* hold = pad ? HoldShown(&pad->path) : nullptr) c.Fill(26, r.y + 25, 508 * HoldProgress(*hold), 2, 1, t.live);
     }
 
@@ -1014,6 +1158,7 @@ void PaintMain(HDC dc)
 
     // options
     DrawSwitch(c, kKbd, L"1 号留空（键盘玩家）", g->cfg.keyboardFirst);
+    DrawButton(c, kPads, L"手柄…", false, true, g->hover == E_PADS, g->pressed == E_PADS);
     DrawButton(c, kHelp, L"快捷键…", false, true, g->hover == E_HELP, g->pressed == E_HELP);
 
     // the ways into the other settings
@@ -1078,6 +1223,7 @@ void ApplyTheme()
     ShortcutsTheme(g->dark);
     SystemSettingsTheme(g->dark);
     PlayerDataTheme(g->dark);
+    PadsTheme(g->dark);
     if (g->hwnd) {
         ApplyTitleBar(g->hwnd, ThemeFor(g->dark));
         Repaint();
@@ -1092,7 +1238,7 @@ int HitMain(float x, float y)
         if (RowRect(n).Has(x, y)) return n;
     const struct { const Rc& r; int id; } parts[] = {
         { kUpdate, E_UPDATE }, { kUp, E_UP }, { kDown, E_DOWN }, { kKbd, E_KBD },
-        { kApply, E_APPLY }, { kAutoApply, E_AUTOAPPLY }, { kKeys, E_KEYS }, { kHelp, E_HELP },
+        { kApply, E_APPLY }, { kAutoApply, E_AUTOAPPLY }, { kKeys, E_KEYS }, { kHelp, E_HELP }, { kPads, E_PADS },
     };
     for (const auto& p : parts)
         if (p.r.Has(x, y)) return p.id;
@@ -1331,36 +1477,68 @@ void TidyBench()
 
 // ---- a sign for the players, who do not look at this window: their pad shakes
 
+// One pad's motors for a sign that this window gives itself.
+void BuzzSet(const App::Buzz& b, bool on)
+{
+    if (b.ps5) b.ps5->Vibrate(on ? 150 : 0, on ? 150 : 0);
+    else XusbVibrate(b.pad, on ? 150 : 0, on ? 150 : 0);
+}
+
+void BuzzEnd(const App::Buzz& b)
+{
+    if (b.ps5) delete b.ps5;        // what was sent last still reaches the pad before it is closed
+    else CloseHandle(b.pad);
+}
+
 void BuzzTick()
 {
     for (size_t i = g->buzzing.size(); i-- > 0;) {
         App::Buzz& b = g->buzzing[i];
         b.steps--;
-        const bool on = b.steps > 0 && b.steps % 2 == 1;
-        XusbVibrate(b.pad, on ? 150 : 0, on ? 150 : 0);
+        BuzzSet(b, b.steps > 0 && b.steps % 2 == 1);
         if (b.steps > 0) continue;
-        CloseHandle(b.pad);
+        BuzzEnd(b);
         g->buzzing.erase(g->buzzing.begin() + i);
     }
     if (g->buzzing.empty()) KillTimer(g->hwnd, T_BUZZ);
 }
 
-// Short pulses on one pad. Only pads with an Xbox-type driver can be shaken; none is when vibration is switched off.
+// Short pulses on one pad: an Xbox-type pad, or a PS5 pad on a cable. While the vibration thread holds the pad
+// (it sits on a controller of the running game) the thread does it: a pad takes its reports from one sender.
+// Otherwise it is done from here.
+void ShakePad(const std::wstring& path, int pulses)
+{
+    if (path.empty() || pulses < 1) return;
+    if (g->rumble.Pulse(path, pulses)) return;
+    for (const App::Buzz& b : g->buzzing)
+        if (b.ps5 && SamePadPath(b.path, path)) return;     // a sign is under way on this PS5 pad: one sender
+    App::Buzz b = { INVALID_HANDLE_VALUE, nullptr, 2 * pulses - 1, path };
+    b.pad = XusbOpen(XusbInterfaceOf(path));
+    if (b.pad == INVALID_HANDLE_VALUE) {
+        const PadDevice* d = PadAt(path);
+        if (!d || !d->playStation || d->link == PadLink::Bluetooth) return;     // nothing that can be shaken
+        b.ps5 = new ds5::Pad;
+        if (!b.ps5->Open(path) || !b.ps5->CanSend()) {
+            delete b.ps5;
+            return;
+        }
+    }
+    BuzzSet(b, true);
+    g->buzzing.push_back(b);
+    SetTimer(g->hwnd, T_BUZZ, 160, nullptr);
+}
+
+// The same as a sign to the players; none is given when vibration is switched off.
 void BuzzPad(const std::wstring& path, int pulses)
 {
-    if (g->cfg.vibration == Config::VibrationOff || path.empty() || pulses < 1) return;
-    const HANDLE pad = XusbOpen(XusbInterfaceOf(path));
-    if (pad == INVALID_HANDLE_VALUE) return;
-    XusbVibrate(pad, 150, 150);
-    g->buzzing.push_back({ pad, 2 * pulses - 1 });
-    SetTimer(g->hwnd, T_BUZZ, 160, nullptr);
+    if (g->cfg.vibration != Config::VibrationOff) ShakePad(path, pulses);
 }
 
 void StopBuzz()
 {
     for (const App::Buzz& b : g->buzzing) {
-        XusbVibrate(b.pad, 0, 0);
-        CloseHandle(b.pad);
+        BuzzSet(b, false);
+        BuzzEnd(b);
     }
     g->buzzing.clear();
 }
@@ -1817,12 +1995,13 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         } else {
             SetStatus(err);
         }
+        WatchBatteries(true);
         RefreshList(true);
         UpdateGame();
         for (const PadDevice& d : g->input.Devices()) g->deviceSignature += GuidStr(d.instance) + L"|" + d.path + L"\n";
         LogSnapshot(L"启动");
         FollowSeats();
-        g->seats.Remember(g->cur, g->input.Devices(), true);
+        g->seats.Remember(g->cur, GamePads(), true);
         g->seats.Save();
         SeatNewPads();
 
@@ -1907,6 +2086,15 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (++g->polls % 10 == 0) {
                 UpdatePlayers();
                 WatchMatch();
+            }
+            // Every five seconds: is a pad's battery due to be asked for again?
+            if (g->polls % 100 == 0 && !g->enumPending) WatchBatteries(false);
+            // Every second: was a PS5 pad on Bluetooth switched on or off? Windows announces neither; such a
+            // pad counts as connected only while it is on, so the list is made anew.
+            if (g->polls % 20 == 0 && !g->enumPending && g->input.LinkChanged()) {
+                Log(L"蓝牙连接的 PS5 手柄开机或关机了：重新列一遍手柄");
+                g->enumPending = true;
+                SetTimer(hwnd, T_REENUM, 300, nullptr);
             }
             // Not on a list of pads that is about to be read again.
             if (!g->enumPending) {

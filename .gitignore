@@ -10,6 +10,10 @@ doc/ui/
 doc/ui-mockup-ingame-*.png
 tools/make-ui-mockup-ingame.ps1
 
+# design drafts of the pads window of 2.3: an earlier design, not the window that was built
+doc/ui-mockup-pads-*.png
+tools/make-ui-mockup-pads.ps1
+
 # editor and assistant settings of whoever works here
 .vs/
 .vscode/

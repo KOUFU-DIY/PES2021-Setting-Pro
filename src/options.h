@@ -9,8 +9,10 @@
 // (plain functions, so that they can be checked without a window)
 
 // The 24 button slots of settings.dat in the order they are shown, two columns of twelve, and their names.
+// playStation: as a PlayStation pad has them printed on it (□ × ○ △, L1 L2 R1 R2) - the names of an Xbox pad
+// otherwise, which is what the game's own settings program shows.
 extern const int kSlotOrder[24];
-const wchar_t* SlotName(int slot);
+const wchar_t* SlotName(int slot, bool playStation = false);
 
 // What a rule stands for, in words: "按钮 4", "Z 轴 +", "苦力帽 ↑", the name of a key, "未设置".
 // hasAxis: the axes of the pad the rule belongs to (PadDevice::hasAxis); null when they are not known.
@@ -45,8 +47,8 @@ struct KeyCap {
     std::wstring text;
     bool free = false;
 };
-// hasAxis: as for RuleText.
-std::vector<KeyCap> KeyCaps(const HeldKeys& held, const bool* hasAxis);
+// hasAxis: as for RuleText. playStation: as for SlotName.
+std::vector<KeyCap> KeyCaps(const HeldKeys& held, const bool* hasAxis, bool playStation = false);
 
 // ---------------------------------------------------------------- display and network
 

@@ -2,6 +2,7 @@
 // which is what the .bat shortcuts use.
 #include "app.h"
 #include "diag.h"
+#include "ds5.h"
 #include "log.h"
 #include "mapping.h"
 #include "release.h"
@@ -165,6 +166,9 @@ int RunCli(HINSTANCE inst, const Cli& cli)
     }
     input.Refresh(cfg);
     const std::vector<PadDevice>& attached = input.Devices();
+    // ... and with the PS5 pads on Bluetooth that are switched off, which do not count as connected but which the
+    // game holds on to: for whatever is settled with the game, and for the record of who sits where.
+    const std::vector<PadDevice> held = input.ForGame();
     for (const PadDevice& d : attached) roster.Seen(d);
 
     if (cli.command == L"rumble") {
@@ -177,7 +181,20 @@ int RunCli(HINSTANCE inst, const Cli& cli)
                 const std::wstring face = XusbInterfaceOf(d.path);
                 HANDLE h = XusbOpen(face);
                 if (h == INVALID_HANDLE_VALUE) {
-                    Out(Fmt(L"  [%d] %s: %s", n++, d.name.c_str(), face.empty() ? L"没有 Xbox 类的驱动接口，不能震动" : L"驱动接口打不开"));
+                    // A PS5 pad on a cable takes reports of its own; one on Bluetooth is left alone (ds5.h).
+                    ds5::Pad pad;
+                    if (face.empty() && d.playStation && d.link != PadLink::Bluetooth && pad.Open(d.path) && pad.CanSend()) {
+                        bool sent = pad.Vibrate(160, 0);
+                        Sleep(250);
+                        sent = pad.Vibrate(0, 160) && sent;
+                        Sleep(250);
+                        sent = pad.Vibrate(0, 0) && sent;
+                        Out(Fmt(L"  [%d] %s: %s（PS5 手柄，数据线）", n++, d.name.c_str(), sent ? L"已发送（左马达 0.25 秒，再右马达 0.25 秒）" : L"命令没有发出去"));
+                        continue;
+                    }
+                    Out(Fmt(L"  [%d] %s: %s", n++, d.name.c_str(), !face.empty() ? L"驱动接口打不开" :
+                        d.playStation ? L"蓝牙连接的 PS5 手柄，这个命令不给它发震动（接数据线就能试；游戏里它靠「蓝牙完整功能」震）"
+                                      : L"不是 Xbox 类手柄，也不是 PS5 手柄，不能震动"));
                     continue;
                 }
                 bool ok = XusbVibrate(h, 160, 0);
@@ -205,6 +222,8 @@ int RunCli(HINSTANCE inst, const Cli& cli)
         const int seconds = cli.argument.empty() ? 120 : std::max(1, _wtoi(cli.argument.c_str()));
         const bool strong = cfg.vibration == Config::VibrationStrong;
         RumbleBridge bridge;
+        bridge.SetLook(RumbleBridge::LookOf(cfg));
+        bridge.SetQuiet(cfg.quietPads);
         bridge.Start(strong ? RumbleBridge::Strong : RumbleBridge::Game, cfg.triggerPercent);
         Out(Fmt(L"震动转发运行 %d 秒（%s）；明细在日志里。", seconds, strong ? L"加强：带扳机马达" : L"原版"));
         RumbleBridge::Status last;
@@ -249,7 +268,7 @@ int RunCli(HINSTANCE inst, const Cli& cli)
         PrintDevices(attached);
         if (cli.command == L"status") {
             Out(live.Diagnostics(cli.deep));
-            if (loaded == LoadResult::Ok) Out(DiagGameDevices(live, attached, cur));
+            if (loaded == LoadResult::Ok) Out(DiagGameDevices(live, held, cur));
         }
         roster.Save();
         return loaded == LoadResult::Ok ? 0 : 1;
@@ -262,11 +281,11 @@ int RunCli(HINSTANCE inst, const Cli& cli)
             return 1;
         }
         if (loaded != LoadResult::Ok) InitDefaultSettings(cur);
-        CommitResult c = CommitSettings(cli.path, cur, bak, false, pushLive, LiveGame::Auto, live, roster, attached, cfg);
+        CommitResult c = CommitSettings(cli.path, cur, bak, false, pushLive, LiveGame::Auto, live, roster, held, cfg);
         if (c.ok) {
             Seats restored;
             restored.Load();
-            restored.Remember(bak, attached, false);
+            restored.Remember(bak, held, false);
             restored.Save();
         }
         Out(c.ok ? L"已用备份还原。" + c.message : c.message);
@@ -291,7 +310,7 @@ int RunCli(HINSTANCE inst, const Cli& cli)
     const SettingsData onDisk = cur;
     Seats seats;
     seats.Load();
-    const bool followed = seats.Reconcile(cur, attached);
+    const bool followed = seats.Reconcile(cur, held);
     if (followed) Out(L"同型号手柄的编号变了，已按原来的座位调整。");
 
     if (applyOnly) {
@@ -300,24 +319,24 @@ int RunCli(HINSTANCE inst, const Cli& cli)
             return 1;
         }
         if (followed) {
-            CommitResult c = CommitSettings(cli.path, onDisk, cur, true, false, LiveGame::Auto, live, roster, attached, cfg);
+            CommitResult c = CommitSettings(cli.path, onDisk, cur, true, false, LiveGame::Auto, live, roster, held, cfg);
             if (!c.ok) {
                 Out(c.message);
                 return 1;
             }
         }
-        seats.Remember(cur, attached, true);
+        seats.Remember(cur, held, true);
         seats.Save();
         // Something is not applied yet: the least disturbing way. Already in line (or --full): match all pads again.
-        const bool full = cli.full || (!cli.light && live.Open() == LiveGame::Ready && live.InSync(cur, attached));
+        const bool full = cli.full || (!cli.light && live.Open() == LiveGame::Ready && live.InSync(cur, held));
         const ULONGLONG start = GetTickCount64();
-        LiveGame::ApplyResult r = live.Apply(cur, full ? LiveGame::Full : cli.light ? LiveGame::LightOnly : LiveGame::Auto, attached);
+        LiveGame::ApplyResult r = live.Apply(cur, full ? LiveGame::Full : cli.light ? LiveGame::LightOnly : LiveGame::Auto, held);
         if (r.state == LiveGame::NotRunning) {
             Out(L"游戏没有在运行。");
             return 1;
         }
-        std::wstring message = DescribeLive(r, cur, attached, roster, cfg);
-        LogLive(r, GetTickCount64() - start, message, live, cur, attached);
+        std::wstring message = DescribeLive(r, cur, held, roster, cfg);
+        LogLive(r, GetTickCount64() - start, message, live, cur, held);
         Out(message);
         return (r.applied || r.pending) ? 0 : 1;
     }
@@ -367,12 +386,12 @@ int RunCli(HINSTANCE inst, const Cli& cli)
         PrintSlots(next, attached, roster, cfg);
         return 0;
     }
-    CommitResult c = CommitSettings(cli.path, onDisk, next, true, pushLive, LiveGame::Auto, live, roster, attached, cfg);
+    CommitResult c = CommitSettings(cli.path, onDisk, next, true, pushLive, LiveGame::Auto, live, roster, held, cfg);
     if (!c.ok) {
         Out(c.message);
         return 1;
     }
-    seats.Remember(next, attached, keepVacant);
+    seats.Remember(next, held, keepVacant);
     seats.Save();
     Out(summary + c.message);
     Out(Fmt(L"  模式: %s", ModeText(next).c_str()));

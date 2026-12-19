@@ -40,13 +40,16 @@ bool Listed(const std::vector<ScreenSize>& list, ScreenSize size)
 // Left column, then right column, each from top to bottom - the arrangement of the official program.
 const int kSlotOrder[24] = { 4, 6, 12, 14, 13, 15, 16, 18, 17, 19, 10, 9, 5, 7, 3, 0, 1, 2, 20, 22, 21, 23, 11, 8 };
 
-const wchar_t* SlotName(int slot)
+const wchar_t* SlotName(int slot, bool playStation)
 {
     static const wchar_t* const kNames[24] = {
         L"X", L"A", L"B", L"Y", L"LT", L"RT", L"LB", L"RB", L"开始", L"选择", L"L3", L"R3",
         L"十字键 ↑", L"十字键 ↓", L"十字键 ←", L"十字键 →", L"左摇杆 ↑", L"左摇杆 ↓", L"左摇杆 ←", L"左摇杆 →",
         L"右摇杆 ↑", L"右摇杆 ↓", L"右摇杆 ←", L"右摇杆 →",
     };
+    // The first eight are the ones that are called differently on a PlayStation pad.
+    static const wchar_t* const kPlayStation[8] = { L"□", L"×", L"○", L"△", L"L2", L"R2", L"L1", L"R1" };
+    if (playStation && slot >= 0 && slot < 8) return kPlayStation[slot];
     return slot >= 0 && slot < 24 ? kNames[slot] : L"";
 }
 
@@ -219,14 +222,14 @@ bool SameHeld(const HeldKeys& a, const HeldKeys& b)
     return true;
 }
 
-std::vector<KeyCap> KeyCaps(const HeldKeys& held, const bool* hasAxis)
+std::vector<KeyCap> KeyCaps(const HeldKeys& held, const bool* hasAxis, bool playStation)
 {
     std::vector<KeyCap> caps;
     // The buttons in the order one names them, which is also the order the long presses are written in
     // ("LT + LB + 选择"): A B X Y, LT RT, LB RB, L3 R3, select, start.
     static const int kButtons[] = { 1, 2, 0, 3, 4, 5, 6, 7, 10, 11, 9, 8 };
     for (int slot : kButtons)
-        if (held.slot[slot]) caps.push_back({ SlotName(slot), false });
+        if (held.slot[slot]) caps.push_back({ SlotName(slot, playStation), false });
     // The d-pad and the sticks have four slots each - up, down, left, right - and are shown as one thing that
     // points somewhere.
     static const struct { int first; const wchar_t* name; } kWays[] = { { 12, L"十字键" }, { 16, L"左摇杆" }, { 20, L"右摇杆" } };
@@ -461,6 +464,13 @@ int PadSlot()
     return 0;
 }
 
+// A slot's name as the window shows it: for a PlayStation pad, what is printed on such a pad.
+const wchar_t* Slot(int slot)
+{
+    const PadDevice* pad = w->pad ? Pad() : nullptr;
+    return SlotName(slot, pad && pad->playStation);
+}
+
 // ---------------------------------------------------------------- waiting for a key, typing a port
 
 void StopWaiting()
@@ -479,14 +489,14 @@ void StartWaiting(int slot)
     w->waiting = slot;
     w->hasBase = false;
     if (w->pad) SetTimer(w->hwnd, T_WATCH, 30, nullptr);
-    Say(Fmt(L"「%s」用哪个键？现在按%s。Esc 取消。", SlotName(slot), w->pad ? L"手柄上的键，或推摇杆、扳机" : L"键盘上的键"));
+    Say(Fmt(L"「%s」用哪个键？现在按%s。Esc 取消。", Slot(slot), w->pad ? L"手柄上的键，或推摇杆、扳机" : L"键盘上的键"));
 }
 
 // " …" to add to the news of a rule going into a slot, when another slot has that rule now and loses it.
 std::wstring LoserNote(const HidRule rules[24], int slot, HidRule rule)
 {
     for (int i = 0; i < 24; i++)
-        if (i != slot && rules[i].type == rule.type && rules[i].index == rule.index) return Fmt(L"（原来用它的「%s」现在没有键了）", SlotName(i));
+        if (i != slot && rules[i].type == rule.type && rules[i].index == rule.index) return Fmt(L"（原来用它的「%s」现在没有键了）", Slot(i));
     return L"";
 }
 
@@ -502,7 +512,7 @@ void TakeKey(WPARAM key, LPARAM info)
     const int slot = w->waiting;
     const HidRule rule = { 0x10, code };
     StopWaiting();
-    Change(Fmt(L"%s = %s%s", SlotName(slot), KeyName(code).c_str(), LoserNote(Cur().hid[0].rule, slot, rule).c_str()), true,
+    Change(Fmt(L"%s = %s%s", Slot(slot), KeyName(code).c_str(), LoserNote(Cur().hid[0].rule, slot, rule).c_str()), true,
         [=](SettingsData& s) { AssignRule(s.hid[0].rule, slot, rule); });
 }
 
@@ -537,7 +547,7 @@ void WatchPad()
     const GUID instance = pad->instance;
     const std::wstring text = RuleText(rule, pad->hasAxis) + LoserNote(Cur().hid[PadSlot()].rule, slot, rule);
     StopWaiting();
-    Change(Fmt(L"%s = %s", SlotName(slot), text.c_str()), true, [=](SettingsData& s) {
+    Change(Fmt(L"%s = %s", Slot(slot), text.c_str()), true, [=](SettingsData& s) {
         for (int n = 1; n <= 8; n++)
             if (GuidEq(s.hid[n].guid, instance)) AssignRule(s.hid[n].rule, slot, rule);
     });
@@ -581,7 +591,7 @@ std::wstring HeldNote(bool& warn)
     for (int i = 0; i < 24; i++) {
         if (!SlotLit(kSlotOrder[i])) continue;
         if (!names.empty()) names += L"、";
-        names += SlotName(kSlotOrder[i]);
+        names += Slot(kSlotOrder[i]);
     }
     const PadDevice* pad = w->pad ? Pad() : nullptr;
     for (const HidRule rule : w->held.free) loose += L"「" + RuleText(rule, pad ? pad->hasAxis : nullptr) + L"」";
@@ -830,7 +840,7 @@ void DrawGrid(Canvas& c, float top, const HidRule* rules, const bool* hasAxis)
         const float x = kLeft + (i / 12) * 224, y = top + 7 + (i % 12) * kCell;
         // What the slot is set to is held right now: the cell is filled, which a cell that waits is not.
         const bool lit = rules && w->waiting != slot && SlotLit(slot);
-        c.Text(SlotName(slot), x, y, 62, kCell, lit ? t.liveText : t.sub, Canvas::Left, lit, 8.5f);
+        c.Text(Slot(slot), x, y, 62, kCell, lit ? t.liveText : t.sub, Canvas::Left, lit, 8.5f);
         const Rc cell = { x + 64, y + 2, 140, kCell - 4 };
         const bool hot = rules && w->hover == id, down = hot && w->pressed == id;
         if (w->waiting == slot) {

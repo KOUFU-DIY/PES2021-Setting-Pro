@@ -5,8 +5,15 @@
 // pad's driver, the one xinput*.dll itself uses, so XInput's limit of four pads does not apply.
 // The "strong" mode adds the trigger motors of Xbox One type pads: their driver takes, on the same handle, the
 // command of the pad's own protocol that sets all four motors.
+// A PS5 pad on a cable gets the same two values in reports of its own (ds5.h); "strong" is its harder way of
+// shaking. The same thread sets its lights: one pad takes reports from one sender only, or the one's report ends
+// the vibration the other started.
+// A PS5 pad on Bluetooth gets all of that unless it is switched off (Look::radio): the pad is then read and
+// sent to by an object of its own (forward.h), which this thread tells what to do.
 #pragma once
 #include "common.h"
+
+struct Config;
 
 // The driver interface of the Xbox-type pad behind a HID device path; empty when the pad has none (it is not an
 // Xbox-type pad, or it is gone).
@@ -30,6 +37,11 @@ struct XusbState {
 };
 // False when the driver does not answer, or says that no pad is there.
 bool XusbRead(HANDLE h, XusbState& st);
+// What the driver knows of the pad's battery, as XInput hands it out: type 0 no pad, 1 on a cable, 2 alkaline,
+// 3 rechargeable, 0xFF not known; level 0 empty, 1 low, 2 medium, 3 full. False when the driver does not answer.
+// (The same question xinput1_4.dll asks; its form is not documented. Real pads answer it as XInput does: tried on
+// 2026-12-18. Over Bluetooth the driver knows of no battery.)
+bool XusbBattery(HANDLE h, int& type, int& level);
 
 // True for the interface of an Xbox One type pad (Xbox One, Series, Elite; on a cable, the wireless adapter or
 // Bluetooth): those take the four-motor command. An Xbox 360 type pad, and the virtual pads modelled on it, has
@@ -72,18 +84,51 @@ struct PadMotors {
     bool handover = false;              // the other command has just stopped a vibration: the next one waits a moment
 };
 
+// The vibration every controller's pad gets once that of other controllers is shared with it. It sends nothing
+// and reads nothing, so it can be tried out without a game.
+struct SharedVibration {
+    float left[8] = {}, right[8] = {};      // by controller, 0..1
+    bool shared[8] = {};                    // somebody else's vibration made it stronger than its own
+};
+// left, right: what the game wants on each controller (0..1). off: the game's vibration is off for that
+// controller - it has none to give, and takes none. side: 1 = home, 2 = away, 0 = it does not play, or that is not
+// known: nothing is shared with it or from it. mates: the controllers of its own side share with a controller;
+// rivals: those of the other side do. A motor gets the strongest of what is meant for it.
+SharedVibration ShareVibration(const float left[8], const float right[8], const bool off[8], const int side[8], bool mates, bool rivals);
+
 class RumbleBridge {
 public:
     enum Mode {
+        Off,        // no vibration; the thread still looks after what PS5 pads show
         Game,       // the two motors, as the game drives them
-        Strong,     // ... and the trigger motors follow the left motor
+        Strong,     // ... and the trigger motors follow the left motor; a PS5 pad shakes the harder way
     };
+    // What PS5 pads show while they sit on a controller of the running game (the numbers are those of Config:
+    // Lightbar, Leds).
+    struct Look {
+        int lightbar = 0;
+        uint32_t lightColour = 0;           // 0xRRGGBB, for the bar in one colour of the user's choosing
+        int leds = 0, ledBrightness = 1;
+        bool radio = false;                 // PS5 pads on Bluetooth too: they are read here and written into the game
+    };
+    // What the options say about it.
+    static Look LookOf(const Config& cfg);
 
     ~RumbleBridge() { Stop(); }
     // Runs on a thread of its own until Stop. Does nothing while no game runs or the game is in XInput mode.
     void Start(Mode mode, int triggerPercent);
     // Changes what a running bridge does.
     void Set(Mode mode, int triggerPercent);
+    // Whether, during a match, a pad also gets the vibration of the other controllers of its own team (mates)
+    // and of the other team (rivals).
+    void SetShare(bool mates, bool rivals);
+    void SetLook(const Look& look);
+    // The pads that are not to vibrate, by PadKey (devices.h).
+    void SetQuiet(const std::vector<std::wstring>& keys);
+    // Shakes one pad shortly, this many times: a sign to its player, or to find out which pad is which. True
+    // when the thread holds the pad and does it. False when it does not (no game is read, or the pad sits on no
+    // controller of the game): then nobody else talks to the pad, and the caller can do it itself.
+    bool Pulse(const std::wstring& hidPath, int pulses);
     void Stop();
     bool Running() const { return thread_ != nullptr; }
 
@@ -91,8 +136,10 @@ public:
         bool watching = false;      // a game in DirectInput mode is being read
         bool gameOff = false;       // ... and its own "controller vibration" option is off
         int bound = 0;              // controllers that have a pad in the game
-        int pads = 0;               // of those: pads that can be given vibration
+        int pads = 0;               // of those: pads that are given vibration
         int triggerPads = 0;        // of those: pads whose trigger motors are driven as well
+        int lit = 0;                // PS5 pads whose lights are looked after
+        int radios = 0;             // of those: pads on Bluetooth, read here and written into the game
         unsigned long long commands = 0;    // vibration commands sent so far (starts and stops)
     };
     Status GetStatus();
@@ -103,8 +150,20 @@ private:
 
     HANDLE thread_ = nullptr;
     HANDLE stop_ = nullptr;
+    HANDLE wake_ = nullptr;         // set when something was asked for: the thread looks at once
     SRWLOCK lock_ = SRWLOCK_INIT;
     Status status_;
     volatile LONG mode_ = Game;
     volatile LONG triggerPercent_ = 20;
+    volatile LONG share_ = 0;       // 1: with the own team, 2: with the other team
+    // Behind the lock; `changes_` goes up with every change, so that the thread only looks when there is one.
+    volatile LONG changes_ = 0;
+    Look look_;
+    std::vector<std::wstring> quiet_;
+    struct Sign {
+        std::wstring path;
+        int pulses;
+    };
+    std::vector<Sign> signs_;               // asked for with Pulse, not yet taken up by the thread
+    std::vector<std::wstring> held_;        // the pads the thread can shake right now, by device path
 };

@@ -5,6 +5,32 @@
 struct IDirectInput8W;
 struct IDirectInputDevice8W;
 
+// How a pad is connected, as far as the devices above it tell.
+enum class PadLink {
+    Unknown,
+    Cable,
+    Bluetooth,
+    Wireless,       // through a receiver of its own (the Xbox wireless adapter)
+    Virtual,        // made by a program: the pads of remote players (Parsec, UU), ViGEm
+};
+// "有线", "蓝牙", "无线", "虚拟"; "" when it is not known.
+const wchar_t* LinkName(PadLink link);
+
+// What a pad tells about its battery.
+struct PadBattery {
+    enum Kind {
+        None,       // nothing: it has none, or does not tell
+        Percent,    // value is 0..100
+        Steps,      // value is one of four: 0 empty, 1 low, 2 medium, 3 full (all an Xbox-type pad tells)
+    };
+    Kind kind = None;
+    int value = 0;
+    bool charging = false;      // it hangs on a cable and takes charge
+    bool full = false;          // ... and has all it can take
+    bool Low() const { return kind == Percent ? value <= 20 && !charging && !full : kind == Steps && value <= 1; }
+    bool Same(const PadBattery& o) const { return kind == o.kind && value == o.value && charging == o.charging && full == o.full; }
+};
+
 struct PadDevice {
     GUID instance = {};         // what settings.dat stores
     GUID product = {};
@@ -21,10 +47,20 @@ struct PadDevice {
     int joystickId = -1;
     int axes = 0, buttons = 0, povs = 0;
     uint64_t arrival = 0;       // when Windows last saw the pad being connected (FILETIME), 0 when unknown
+    PadLink link = PadLink::Unknown;
+    bool playStation = false;   // a PS5 pad (DualSense, DualSense Edge): what ds5.h can talk to
+    bool xbox = false;          // an Xbox-type pad: it has the driver interface that takes vibration (rumble.h)
+    bool triggerMotors = false; // ... and motors in its triggers as well (Xbox One and later)
+    PadBattery battery;         // as it was last read (PadInput::ReadBatteries)
+    uint16_t firmware = 0;      // a PS5 pad on a cable: its "update version", 0x0630 for 6.30; 0 when not known
     bool ignored = false;       // on the ignore list (e.g. the old tool's virtual pads)
     bool active = false;        // some control is away from rest right now
     unsigned presses = 0;       // counts idle -> active transitions
 };
+
+// What a pad is known by in this tool's own records of single pads (whose vibration is switched off): what it is
+// plugged into when that is known - it stays the same when the pad comes back as a new device - else its device.
+std::wstring PadKey(const std::wstring& path);
 
 // What a pad's controls are doing at one moment: what is needed to tell which control somebody just pressed.
 struct PadState {
@@ -43,6 +79,20 @@ std::wstring PathToInstanceId(const std::wstring& path);
 // on the same port, so this tells that it is the same pad. Empty when the path has no such device above it.
 std::wstring PortOf(const std::wstring& path);
 
+// The Bluetooth address of the device behind a HID path, out of the name Windows gives the device above it
+// ("BTHENUM\{00001124-...}_VID&..._PID&...\...&<twelve hex digits>_C00000000"). 0 when there is none: the path
+// is not that of a device on classic Bluetooth.
+uint64_t BluetoothAddressOf(const std::wstring& hidPath);
+// Whether the computer has a Bluetooth link to that device right now, by its own records: nothing is asked of
+// the device (the property {83DA6326-97A6-4088-9453-A1923F573B29} 15 of the node "BTHENUM\DEV_<address>": seen
+// false with a PS5 pad switched off and true with it on). node: where the caller keeps that node between calls,
+// 0 at first. True when Windows does not say.
+bool BluetoothLinkUp(uint64_t address, unsigned long& node);
+// True for a PS5 pad on Bluetooth that is switched off or out of reach. Once paired, such a pad stays a device of
+// Windows: DirectInput goes on listing it and the game goes on holding it, with the controls as they last were -
+// but nobody is there. False for every other device, and when Windows does not say. Any thread.
+bool PadAsleep(const std::wstring& hidPath);
+
 // Options stored in config.ini.
 struct Config {
     bool keyboardFirst = false; // controller 1 is left empty for the keyboard player
@@ -52,6 +102,10 @@ struct Config {
     enum Vibration { VibrationOff, VibrationGame, VibrationStrong };
     Vibration vibration = VibrationGame;
     int triggerPercent = 20;    // Strong: strength of the trigger motors, in percent of the left motor ("TriggerRumble=")
+    // During a match a pad also gets the vibration the game wants on the other controllers of its own team
+    // ("ShareMates=0|1"), and on those of the other team ("ShareRivals=0|1"): what a team-mate or an opponent
+    // feels, everybody feels. Off unless switched on.
+    bool shareMates = false, shareRivals = false;
     enum Look { Auto, Light, Dark };
     Look theme = Auto;          // Auto follows Windows; only settable in the file ("Theme=auto|light|dark")
     bool checkRelease = true;   // look on GitHub for a newer release by itself; only settable in the file ("CheckUpdate=0|1")
@@ -68,10 +122,34 @@ struct Config {
     std::wstring gameFolder;    // where the game was last seen running, to know what is installed there ("[Game] Folder=")
     std::vector<std::pair<uint16_t, uint16_t>> ignore;  // vid, pid (0xFFFF = any pid)
 
+    // Single pads whose vibration is switched off, by PadKey ("[Pads] NoVibration=", the keys joined by "|").
+    std::vector<std::wstring> quietPads;
+    bool Quiet(const std::wstring& key) const;
+    void SetQuiet(const std::wstring& key, bool quiet);
+
+    // What a PS5 pad shows while it sits on a controller of the running game ("[Pads]").
+    // The light bar ("Light=cursor|kit|radar|own|off"): the colour of the controller's cursor in the game
+    // (kCursorColours); of the kit of the team it plays for; of that team on the radar; one colour of the user's
+    // choosing; dark.
+    enum Lightbar { BarCursor, BarKit, BarRadar, BarOwn, BarOff, BarCount };
+    Lightbar lightbar = BarCursor;
+    uint32_t lightColour = 0x00A0FF;    // BarOwn: 0xRRGGBB ("LightColour=")
+    // The five small lights ("Leds=number|battery|off"): which controller; how full the battery is; dark.
+    enum Leds { LedsNumber, LedsBattery, LedsOff, LedsCount };
+    Leds leds = LedsOff;
+    int ledBrightness = 1;              // 0 bright, 1 medium, 2 dim ("LedBrightness=")
+    // A PS5 pad on Bluetooth gets vibration and lights too, and tells its battery ("Bluetooth=0|1"): this program
+    // then reads the pad itself and writes its input into the game, which can no longer read it (forward.h). On
+    // unless switched off.
+    bool radio = true;
+
     void Load();
     void Save() const;
     bool Ignored(uint16_t vid, uint16_t pid) const;
 };
+// The colour of each controller's cursor in the game, 1..8, 0xRRGGBB: what the light bar of a PS5 pad shows by
+// default, and what this program draws the controllers' numbers on.
+extern const uint32_t kCursorColours[8];
 
 class PadInput {
 public:
@@ -79,8 +157,17 @@ public:
     // hwnd may be null: enumeration still works, input polling is then unavailable.
     bool Init(HWND hwnd, std::wstring& err);
     void Shutdown();
-    // Re-enumerates attached game controllers, keeping the ones that are still there open.
+    // Re-enumerates attached game controllers, keeping the ones that are still there open. A PS5 pad on Bluetooth
+    // that is switched off (PadAsleep) is left out although DirectInput lists it: it counts as not connected, like
+    // a pad that was unplugged.
     void Refresh(const Config& cfg);
+    // Whether such a pad was switched on or off since the last Refresh - which nothing announces, so it is asked
+    // for now and then, and the list is then to be made anew.
+    bool LinkChanged() const;
+    // The pads as the game has them: those of Devices() and, after them, the ones left out for being switched
+    // off. The game holds on to those - it takes what DirectInput lists - so whatever is settled with the game
+    // about its controllers (live.h) has to count them in, or it would look as if the game held a pad too many.
+    std::vector<PadDevice> ForGame() const;
     // Reads every open device and updates active / presses. Xbox-type pads are read from their driver, which
     // also answers while another program's window is in front; DirectInput shows Xbox One type pads only to the
     // program in front.
@@ -92,6 +179,11 @@ public:
     bool Read(const GUID& instance, PadState& st);
     // What the last Poll read from a pad. False when it is not there or could not be read then.
     bool Last(const GUID& instance, PadState& st) const;
+    // Asks the pads that tell about their battery - those that were not asked for a minute, or all of them.
+    // True when something is different from before. A PS5 pad on Bluetooth is never asked: asking makes it
+    // report in a form the game cannot read (ds5.h). What is known of one that is read for the game anyway
+    // (forward.h) is taken from there.
+    bool ReadBatteries(bool all);
 
 private:
     struct Handle {
@@ -101,6 +193,8 @@ private:
         bool ready = false;         // and the cooperative level too: the device can be read
         bool hasBase = false;
         long base[8] = {};          // axis rest positions
+        ULONGLONG firstTick = 0;    // when the device was first read (see Poll: the rest position waits for a real reading)
+        ULONGLONG batteryTick = 0;  // when its battery was last asked for, 0 = never
         bool hasLast = false;       // the last Poll could read the pad
         PadState last;              // ... and this is what it read
         ULONGLONG edgeTick = 0;     // when the pad last went from idle to active
@@ -114,6 +208,7 @@ private:
     bool listLogged_ = false;
     std::vector<PadDevice> devices_;
     std::vector<Handle> handles_;   // parallel to devices_
+    std::vector<PadDevice> asleep_;     // the PS5 pads on Bluetooth that were left out because they are switched off
 };
 
 // A pad this tool has seen before.

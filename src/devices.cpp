@@ -1,4 +1,6 @@
 #include "devices.h"
+#include "ds5.h"
+#include "forward.h"
 #include "rumble.h"
 #include "log.h"
 #include "mapping.h"
@@ -66,7 +68,68 @@ uint64_t ArrivalTime(const std::wstring& path)
     return ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
 }
 
+// How the pad behind a HID path is connected. Bluetooth shows in the path itself. For the rest the devices above
+// the pad are looked at, past those that are the pad itself (they carry its model in their id): a receiver of
+// Xbox pads; a USB hub; or neither - then nothing real is there, and a program made the pad.
+PadLink LinkOf(const std::wstring& path)
+{
+    if (path.empty()) return PadLink::Unknown;
+    std::wstring lower = path;
+    for (wchar_t& c : lower) c = (wchar_t)towlower(c);
+    // The HID services of Bluetooth: 1124 the classic one, 1812 that of the low energy kind.
+    if (lower.find(L"{00001124-0000-1000-8000-00805f9b34fb}") != std::wstring::npos ||
+        lower.find(L"{00001812-0000-1000-8000-00805f9b34fb}") != std::wstring::npos)
+        return PadLink::Bluetooth;
+    const std::wstring id = PathToInstanceId(path);
+    DEVINST node = 0;
+    if (CM_Locate_DevNodeW(&node, const_cast<DEVINSTID_W>(id.c_str()), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) return PadLink::Unknown;
+    const size_t vid = id.find(L"VID_");
+    const std::wstring model = vid != std::wstring::npos && id.size() >= vid + 17 ? id.substr(vid, 17) : L"";
+    // Microsoft's receivers for Xbox pads: the adapters for Xbox One pads, the receiver for Xbox 360 pads.
+    static const wchar_t* const kReceivers[] = { L"VID_045E&PID_02FE", L"VID_045E&PID_02E6", L"VID_045E&PID_0719", L"VID_045E&PID_0291" };
+    PadLink link = PadLink::Unknown;
+    for (int level = 0; level < 8; level++) {
+        DEVINST parent = 0;
+        wchar_t deviceId[MAX_DEVICE_ID_LEN] = L"";
+        if (CM_Get_Parent(&parent, node, 0) != CR_SUCCESS || CM_Get_Device_IDW(parent, deviceId, _countof(deviceId), 0) != CR_SUCCESS) break;
+        node = parent;
+        std::wstring upper = deviceId;
+        for (wchar_t& c : upper) c = (wchar_t)towupper(c);
+        if (upper.compare(0, 5, L"HTREE") == 0) break;      // the root of all devices
+        for (const wchar_t* receiver : kReceivers)
+            if (upper.find(receiver) != std::wstring::npos) return PadLink::Wireless;
+        if (upper.compare(0, 3, L"BTH") == 0) return PadLink::Bluetooth;
+        if (!model.empty() && upper.find(model) != std::wstring::npos) continue;    // still the pad itself
+        // The first device that is not the pad decides, unless a receiver shows further up.
+        if (link == PadLink::Unknown) link = upper.compare(0, 4, L"USB\\") == 0 ? PadLink::Cable : PadLink::Virtual;
+    }
+    return link;
+}
+
+std::wstring Lower(std::wstring s)
+{
+    for (wchar_t& c : s) c = (wchar_t)towlower(c);
+    return s;
+}
+
 } // namespace
+
+const wchar_t* LinkName(PadLink link)
+{
+    switch (link) {
+    case PadLink::Cable: return L"有线";
+    case PadLink::Bluetooth: return L"蓝牙";
+    case PadLink::Wireless: return L"无线";
+    case PadLink::Virtual: return L"虚拟";
+    default: return L"";
+    }
+}
+
+std::wstring PadKey(const std::wstring& path)
+{
+    const std::wstring port = PortOf(path);
+    return !port.empty() ? port : PathToInstanceId(path);
+}
 
 std::wstring PathToInstanceId(const std::wstring& path)
 {
@@ -103,7 +166,131 @@ std::wstring PortOf(const std::wstring& path)
     return port;
 }
 
+// ---------------------------------------------------------------- pads on Bluetooth
+
+uint64_t BluetoothAddressOf(const std::wstring& hidPath)
+{
+    const std::wstring id = PathToInstanceId(hidPath);
+    DEVINST node = 0, parent = 0;
+    if (id.empty() || CM_Locate_DevNodeW(&node, const_cast<DEVINSTID_W>(id.c_str()), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) return 0;
+    wchar_t up[MAX_DEVICE_ID_LEN] = L"";
+    if (CM_Get_Parent(&parent, node, 0) != CR_SUCCESS || CM_Get_Device_IDW(parent, up, _countof(up), 0) != CR_SUCCESS) return 0;
+    std::wstring s = up;
+    for (wchar_t& c : s) c = (wchar_t)towupper(c);
+    // Only the device above a HID device on classic Bluetooth is named like that.
+    if (s.compare(0, 8, L"BTHENUM\\") != 0) return 0;
+    const size_t amp = s.find_last_of(L'&');
+    if (amp == std::wstring::npos || s.size() < amp + 13) return 0;
+    uint64_t address = 0;
+    for (size_t i = amp + 1; i < amp + 13; i++) {
+        const wchar_t ch = s[i];
+        const int v = ch >= L'0' && ch <= L'9' ? ch - L'0' : ch >= L'A' && ch <= L'F' ? ch - L'A' + 10 : -1;
+        if (v < 0) return 0;
+        address = address << 4 | (uint64_t)v;
+    }
+    return address;
+}
+
+namespace {
+
+// The node Windows keeps for the Bluetooth device itself ("BTHENUM\DEV_<twelve hex digits>\..."). 0 when it has none.
+DEVINST BluetoothNodeOf(uint64_t address)
+{
+    const std::wstring prefix = Fmt(L"BTHENUM\\DEV_%012llX\\", (unsigned long long)address);
+    ULONG length = 0;
+    if (CM_Get_Device_ID_List_SizeW(&length, L"BTHENUM", CM_GETIDLIST_FILTER_ENUMERATOR) != CR_SUCCESS || length < 2) return 0;
+    std::vector<wchar_t> list(length);
+    if (CM_Get_Device_ID_ListW(L"BTHENUM", list.data(), length, CM_GETIDLIST_FILTER_ENUMERATOR) != CR_SUCCESS) return 0;
+    for (const wchar_t* id = list.data(); *id; id += wcslen(id) + 1) {
+        if (_wcsnicmp(id, prefix.c_str(), prefix.size()) != 0) continue;
+        DEVINST node = 0;
+        if (CM_Locate_DevNodeW(&node, const_cast<DEVINSTID_W>(id), CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS) return node;
+    }
+    return 0;
+}
+
+} // namespace
+
+bool BluetoothLinkUp(uint64_t address, unsigned long& node)
+{
+    static const DEVPROPKEY kLinked = { { 0x83DA6326, 0x97A6, 0x4088, { 0x94, 0x53, 0xA1, 0x92, 0x3F, 0x57, 0x3B, 0x29 } }, 15 };
+    if (!address) return true;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (!node) node = BluetoothNodeOf(address);
+        if (!node) return true;
+        DEVPROPTYPE type = 0;
+        BYTE value = 0;
+        ULONG size = sizeof value;
+        if (CM_Get_DevNode_PropertyW((DEVINST)node, &kLinked, &type, &value, &size, 0) == CR_SUCCESS && type == DEVPROP_TYPE_BOOLEAN) return value != 0;
+        node = 0;       // the node may be a new one: looked up once more
+    }
+    return true;
+}
+
+bool PadAsleep(const std::wstring& hidPath)
+{
+    // Only a PS5 pad on classic Bluetooth; its path says both.
+    const std::wstring path = Lower(hidPath);
+    if (path.find(L"{00001124-0000-1000-8000-00805f9b34fb}") == std::wstring::npos) return false;
+    if (path.find(L"054c_pid&0ce6") == std::wstring::npos && path.find(L"054c_pid&0df2") == std::wstring::npos) return false;
+
+    // The pad's address and the node of its Bluetooth device do not change: they are looked up once.
+    struct Seen {
+        std::wstring path;
+        uint64_t address;
+        unsigned long node;
+    };
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static std::vector<Seen> seen;
+    uint64_t address = 0;
+    unsigned long node = 0;
+    AcquireSRWLockShared(&lock);
+    for (const Seen& s : seen)
+        if (s.path == path) {
+            address = s.address;
+            node = s.node;
+        }
+    ReleaseSRWLockShared(&lock);
+    const bool known = address != 0;
+    if (!known) address = BluetoothAddressOf(hidPath);
+    if (!address) return false;
+    const unsigned long was = node;
+    const bool up = BluetoothLinkUp(address, node);
+    if (!known || node != was) {
+        AcquireSRWLockExclusive(&lock);
+        bool have = false;
+        for (Seen& s : seen)
+            if (s.path == path) {
+                s.node = node;
+                have = true;
+            }
+        if (!have) seen.push_back({ path, address, node });
+        ReleaseSRWLockExclusive(&lock);
+    }
+    return !up;
+}
+
 // ---------------------------------------------------------------- Config
+
+// Controllers 1..8 as the game's side selection screen outlines their pads: light blue, red, yellow, green,
+// orange, purple, grey, light brown. Read off a screenshot of it (2026-12-17), where they are mixed with the
+// light background; the game's own table was not found. The game has them fixed, so they are fixed here.
+const uint32_t kCursorColours[8] = { 0x27C2D4, 0xE84D78, 0xDBCB48, 0x55D817, 0xF5910C, 0xC47BE8, 0x7B7D87, 0xD9C499 };
+
+bool Config::Quiet(const std::wstring& key) const
+{
+    for (const std::wstring& k : quietPads)
+        if (_wcsicmp(k.c_str(), key.c_str()) == 0) return true;
+    return false;
+}
+
+void Config::SetQuiet(const std::wstring& key, bool quiet)
+{
+    if (key.empty()) return;
+    for (size_t i = quietPads.size(); i-- > 0;)
+        if (_wcsicmp(quietPads[i].c_str(), key.c_str()) == 0) quietPads.erase(quietPads.begin() + i);
+    if (quiet) quietPads.push_back(key);
+}
 
 void Config::Load()
 {
@@ -116,6 +303,8 @@ void Config::Load()
               : (_wcsicmp(shake.c_str(), L"strong") == 0 || shake == L"2") ? VibrationStrong : VibrationGame;
     triggerPercent = (int)GetPrivateProfileIntW(L"Options", L"TriggerRumble", 20, path.c_str());
     triggerPercent = std::min(std::max(triggerPercent, 0), 100);
+    shareMates = GetPrivateProfileIntW(L"Options", L"ShareMates", 0, path.c_str()) != 0;
+    shareRivals = GetPrivateProfileIntW(L"Options", L"ShareRivals", 0, path.c_str()) != 0;
     const std::wstring look = IniGet(path, L"Options", L"Theme", L"auto");
     theme = _wcsicmp(look.c_str(), L"dark") == 0 ? Dark : _wcsicmp(look.c_str(), L"light") == 0 ? Light : Auto;
     checkRelease = GetPrivateProfileIntW(L"Options", L"CheckUpdate", 1, path.c_str()) != 0;
@@ -152,6 +341,36 @@ void Config::Load()
         }
         ignore.emplace_back((uint16_t)vid, (uint16_t)pid);
     }
+
+    // single pads, and what PS5 pads show and feel
+    quietPads.clear();
+    {
+        // Longer than IniGet takes: a key is a device id, and there can be eight of them.
+        std::vector<wchar_t> buf(8192);
+        GetPrivateProfileStringW(L"Pads", L"NoVibration", L"", buf.data(), (DWORD)buf.size(), path.c_str());
+        std::wstring all = buf.data();
+        size_t at = 0;
+        while (at <= all.size()) {
+            const size_t bar = std::min(all.find(L'|', at), all.size());
+            if (bar > at) quietPads.push_back(all.substr(at, bar - at));
+            at = bar + 1;
+        }
+    }
+    static const wchar_t* const kBars[BarCount] = { L"cursor", L"kit", L"radar", L"own", L"off" };
+    static const wchar_t* const kLeds[LedsCount] = { L"number", L"battery", L"off" };
+    const auto pick = [&](const wchar_t* key, const wchar_t* const* names, int count, int fallback) {
+        const std::wstring chosen = Lower(IniGet(path, L"Pads", key));
+        for (int i = 0; i < count; i++)
+            if (chosen == names[i]) return i;
+        return fallback;
+    };
+    lightbar = (Lightbar)pick(L"Light", kBars, BarCount, BarCursor);
+    leds = (Leds)pick(L"Leds", kLeds, LedsCount, LedsOff);
+    ledBrightness = (int)GetPrivateProfileIntW(L"Pads", L"LedBrightness", 1, path.c_str());
+    ledBrightness = std::min(std::max(ledBrightness, 0), 2);
+    radio = GetPrivateProfileIntW(L"Pads", L"Bluetooth", 1, path.c_str()) != 0;
+    const std::wstring own = IniGet(path, L"Pads", L"LightColour");
+    if (own.size() == 6) lightColour = wcstoul(own.c_str(), nullptr, 16) & 0xFFFFFF;
 }
 
 void Config::Save() const
@@ -164,6 +383,8 @@ void Config::Save() const
     WritePrivateProfileStringW(L"Options", L"Rumble", vibration == VibrationOff ? L"off" : vibration == VibrationStrong ? L"strong" : L"normal",
         path.c_str());
     WritePrivateProfileStringW(L"Options", L"TriggerRumble", Fmt(L"%d", triggerPercent).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Options", L"ShareMates", shareMates ? L"1" : L"0", path.c_str());
+    WritePrivateProfileStringW(L"Options", L"ShareRivals", shareRivals ? L"1" : L"0", path.c_str());
     WritePrivateProfileStringW(L"Options", L"Theme", theme == Dark ? L"dark" : theme == Light ? L"light" : L"auto", path.c_str());
     WritePrivateProfileStringW(L"Options", L"CheckUpdate", checkRelease ? L"1" : L"0", path.c_str());
     WritePrivateProfileStringW(L"Update", L"Latest", newerSeen.empty() ? nullptr : newerSeen.c_str(), path.c_str());
@@ -175,6 +396,20 @@ void Config::Save() const
         text += e.second == 0xFFFF ? Fmt(L"%04X:*", e.first) : Fmt(L"%04X:%04X", e.first, e.second);
     }
     WritePrivateProfileStringW(L"Options", L"Ignore", text.c_str(), path.c_str());
+
+    std::wstring quiet;
+    for (const std::wstring& key : quietPads) quiet += (quiet.empty() ? L"" : L"|") + key;
+    WritePrivateProfileStringW(L"Pads", L"NoVibration", quiet.empty() ? nullptr : quiet.c_str(), path.c_str());
+    static const wchar_t* const kBars[BarCount] = { L"cursor", L"kit", L"radar", L"own", L"off" };
+    static const wchar_t* const kLeds[LedsCount] = { L"number", L"battery", L"off" };
+    WritePrivateProfileStringW(L"Pads", L"Light", kBars[lightbar], path.c_str());
+    WritePrivateProfileStringW(L"Pads", L"LightColour", Fmt(L"%06X", lightColour).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Pads", L"Leds", kLeds[leds], path.c_str());
+    WritePrivateProfileStringW(L"Pads", L"LedBrightness", Fmt(L"%d", ledBrightness).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Pads", L"Bluetooth", radio ? L"1" : L"0", path.c_str());
+    // Options of trial builds that never were released: the feel of the triggers, cursor colours of one's own.
+    WritePrivateProfileStringW(L"Pads", L"Triggers", nullptr, path.c_str());
+    WritePrivateProfileStringW(L"Pads", L"CursorColours", nullptr, path.c_str());
 }
 
 bool Config::Ignored(uint16_t vid, uint16_t pid) const
@@ -215,6 +450,7 @@ void PadInput::Shutdown()
     for (Handle& h : handles_) Release(h);
     handles_.clear();
     devices_.clear();
+    asleep_.clear();
     if (di_) {
         di_->Release();
         di_ = nullptr;
@@ -234,9 +470,9 @@ void PadInput::Refresh(const Config& cfg)
 
     // Every device is opened afresh. DirectInput hands out instance GUIDs per model and position, so after
     // a pad comes or goes a GUID can point at a different pad than before; an old handle would then read the wrong one.
-    std::vector<PadDevice> devices;
+    std::vector<PadDevice> devices, asleep;
     std::vector<Handle> handles;
-    bool changed = found.size() != devices_.size();
+    bool changed = false;
     for (const DIDEVICEINSTANCEW& inst : found) {
         PadDevice d;
         Handle h;
@@ -253,6 +489,7 @@ void PadInput::Refresh(const Config& cfg)
             d.pid = HIWORD(inst.guidProduct.Data1);
         }
         d.ignored = cfg.Ignored(d.vid, d.pid);
+        d.playStation = ds5::ModelOf(d.vid, d.pid) != ds5::NotThis;
 
         const ULONGLONG opening = GetTickCount64();
         const bool opened = SUCCEEDED(di_->CreateDevice(inst.guidInstance, &h.dev, nullptr)) && h.dev;
@@ -266,7 +503,11 @@ void PadInput::Refresh(const Config& cfg)
             const ULONGLONG asking = GetTickCount64();
             d.arrival = ArrivalTime(d.path);
             d.port = PortOf(d.path);
-            h.xusb = XusbOpen(XusbInterfaceOf(d.path));
+            d.link = LinkOf(d.path);
+            const std::wstring driver = XusbInterfaceOf(d.path);
+            h.xusb = XusbOpen(driver);
+            d.xbox = !driver.empty();
+            d.triggerMotors = d.xbox && XusbHasTriggerMotors(driver);
             systemMs += GetTickCount64() - asking;
 
             DIPROPDWORD id = {};
@@ -304,6 +545,14 @@ void PadInput::Refresh(const Config& cfg)
             }
         }
 
+        if (d.playStation && d.link == PadLink::Bluetooth && PadAsleep(d.path)) {
+            // Paired and switched off: DirectInput lists it all the same, with controls that never move. It counts
+            // as not connected; only what is settled with the game counts it in (ForGame).
+            asleep.push_back(d);
+            Release(h);
+            continue;
+        }
+
         // Keep the input state of a pad that is still the same device. That is told by its path: pads of one
         // model swap GUIDs when one of them comes or goes.
         const PadDevice* old = nullptr;     // what this GUID stood for
@@ -316,6 +565,8 @@ void PadInput::Refresh(const Config& cfg)
         if (same) {
             d.active = same->active;
             d.presses = same->presses;
+            d.battery = same->battery;      // until it is asked again
+            d.firmware = same->firmware;
         }
         if (!(old && old->path == d.path)) {
             changed = true;
@@ -327,8 +578,11 @@ void PadInput::Refresh(const Config& cfg)
     const ULONGLONG releasing = GetTickCount64();
     for (Handle& h : handles_) Release(h);
     releaseMs = GetTickCount64() - releasing;
+    if (devices.size() != devices_.size() || asleep.size() != asleep_.size()) changed = true;
+    for (size_t i = 0; !changed && i < asleep.size(); i++) changed = _wcsicmp(asleep[i].path.c_str(), asleep_[i].path.c_str()) != 0;
     devices_.swap(devices);
     handles_.swap(handles);
+    asleep_.swap(asleep);
     const ULONGLONG totalMs = GetTickCount64() - started;
     if (totalMs >= 500)
         Log(L"手柄枚举用了 %llu ms: 列出 %llu，打开设备 %llu，向系统查接入时间和端口 %llu，关闭旧的 %llu，其余 %llu", totalMs, enumMs, openMs,
@@ -348,8 +602,25 @@ void PadInput::Refresh(const Config& cfg)
             text += Fmt(L"      接入时间=%02d:%02d:%02d.%03d | 实例名=%s | 路径=%s | 端口=%s\r\n", at.wHour, at.wMinute, at.wSecond, at.wMilliseconds,
                 d.instanceName.c_str(), d.path.c_str(), d.port.empty() ? L"(无)" : d.port.c_str());
         }
+        for (const PadDevice& d : asleep_) text += L"没开机、不算连着的蓝牙 PS5 手柄: " + d.name + L" | " + d.path + L"\r\n";
         LogText(Fmt(L"DirectInput 枚举到 %d 个游戏控制器:", (int)devices_.size()), text);
     }
+}
+
+bool PadInput::LinkChanged() const
+{
+    for (const PadDevice& d : devices_)
+        if (d.playStation && d.link == PadLink::Bluetooth && PadAsleep(d.path)) return true;
+    for (const PadDevice& d : asleep_)
+        if (!PadAsleep(d.path)) return true;
+    return false;
+}
+
+std::vector<PadDevice> PadInput::ForGame() const
+{
+    std::vector<PadDevice> all = devices_;
+    all.insert(all.end(), asleep_.begin(), asleep_.end());
+    return all;
 }
 
 namespace {
@@ -423,7 +694,10 @@ void PadInput::Poll()
             if (!h.ready) h.ready = h.formatSet && SUCCEEDED(h.dev->SetCooperativeLevel(hwnd_, DISCL_BACKGROUND | DISCL_NONEXCLUSIVE));
             DIJOYSTATE2 st = {};
             HRESULT hr = E_FAIL;
-            if (h.ready) {
+            if (d.playStation && d.link == PadLink::Bluetooth && forward::Controls(d.path, st)) {
+                // A PS5 pad on Bluetooth that this program reads itself: DirectInput gets nothing of it any more.
+                hr = S_OK;
+            } else if (h.ready) {
                 h.dev->Poll();
                 hr = h.dev->GetDeviceState(sizeof st, &st);
                 if (FAILED(hr) && SUCCEEDED(h.dev->Acquire())) {
@@ -437,8 +711,20 @@ void PadInput::Poll()
                 static const wchar_t* kAxisName[8] = { L"X", L"Y", L"Z", L"Rx", L"Ry", L"Rz", L"S0", L"S1" };
                 const long axis[8] = { st.lX, st.lY, st.lZ, st.lRx, st.lRy, st.lRz, st.rglSlider[0], st.rglSlider[1] };
                 if (!h.hasBase) {
-                    memcpy(h.base, axis, sizeof axis);
-                    h.hasBase = true;
+                    // Until the pad's first report is in, DirectInput hands out a made-up state with every axis
+                    // exactly in the middle. Taken for the rest position, that makes an axis which rests at one
+                    // end - the triggers of PlayStation pads - count as pushed from the first real reading on:
+                    // every new list of pads added a press that nobody made, and the pad never looked idle
+                    // again. So the rest position waits for a real reading, 300 ms at most; until then the axes
+                    // do not count.
+                    if (!h.firstTick) h.firstTick = now;
+                    bool madeUp = true;
+                    for (int a = 0; a < 8; a++)
+                        if (axis[a] != 0 && axis[a] != 32767) madeUp = false;
+                    if (!madeUp || now - h.firstTick >= 300) {
+                        memcpy(h.base, axis, sizeof axis);
+                        h.hasBase = true;
+                    }
                 }
                 for (int b = 0; b < 128 && !active; b++) {
                     if (st.rgbButtons[b] & 0x80) {
@@ -452,7 +738,7 @@ void PadInput::Poll()
                         if (!d.active) cause = Fmt(L"方向帽 %d = %lu", p, st.rgdwPOV[p]);
                     }
                 }
-                for (int a = 0; a < 8 && !active; a++) {
+                for (int a = 0; a < 8 && !active && h.hasBase; a++) {
                     long delta = axis[a] - h.base[a];
                     if (delta > kAxisThreshold || delta < -kAxisThreshold) {
                         active = true;
@@ -499,9 +785,14 @@ bool PadInput::Read(const GUID& instance, PadState& st)
         if (!GuidEq(devices_[i].instance, instance)) continue;
         Handle& h = handles_[i];
         if (!h.dev) return false;
+        DIJOYSTATE2 raw = {};
+        if (devices_[i].playStation && devices_[i].link == PadLink::Bluetooth && forward::Controls(devices_[i].path, raw)) {
+            // What this program reads from the pad is what it writes into the game (forward.h).
+            st = ToState(raw, devices_[i].povs);
+            return true;
+        }
         if (!h.ready) h.ready = h.formatSet && SUCCEEDED(h.dev->SetCooperativeLevel(hwnd_, DISCL_BACKGROUND | DISCL_NONEXCLUSIVE));
         if (!h.ready) return false;
-        DIJOYSTATE2 raw = {};
         h.dev->Poll();
         HRESULT hr = h.dev->GetDeviceState(sizeof raw, &raw);
         if (FAILED(hr) && SUCCEEDED(h.dev->Acquire())) {
@@ -513,6 +804,68 @@ bool PadInput::Read(const GUID& instance, PadState& st)
         return true;
     }
     return false;
+}
+
+bool PadInput::ReadBatteries(bool all)
+{
+    const ULONGLONG now = GetTickCount64();
+    bool changed = false;
+    for (size_t i = 0; i < devices_.size(); i++) {
+        PadDevice& d = devices_[i];
+        Handle& h = handles_[i];
+        // (What is known of a PS5 pad on Bluetooth costs no asking: it is looked at every time.)
+        const bool onRadio = d.playStation && d.link == PadLink::Bluetooth;
+        if (d.ignored || (!all && !onRadio && h.batteryTick && now - h.batteryTick < 60000)) continue;
+        PadBattery b;
+        uint16_t firmware = d.firmware;
+        forward::Info radio;
+        if (h.xusb != INVALID_HANDLE_VALUE) {
+            // An Xbox-type pad tells its driver, in four steps; one on a cable has nothing to tell.
+            int type = 0, level = 0;
+            if (XusbBattery(h.xusb, type, level) && (type == 2 || type == 3)) {
+                b.kind = PadBattery::Steps;
+                b.value = level;
+            }
+        } else if (d.playStation && d.link != PadLink::Bluetooth && !d.path.empty()) {
+            // A PS5 pad on a cable says it in every report. Reading takes an object of its own, which sends
+            // nothing: whoever makes the pad shake and shine is not disturbed. One on Bluetooth is left alone.
+            ds5::Pad pad;
+            ds5::State st;
+            if (pad.Open(d.path) && !pad.Bluetooth()) {
+                firmware = pad.Firmware();
+                if (pad.Read(st, 150) && st.battery >= 0) {
+                    b.kind = PadBattery::Percent;
+                    b.value = st.battery;
+                    b.charging = st.power == ds5::State::Charging;
+                    b.full = st.power == ds5::State::Full;
+                }
+            }
+        } else if (onRadio && forward::Lookup(d.path, radio)) {
+            // A PS5 pad on Bluetooth is never asked from here; while it is read for the game (forward.h) its
+            // reports say it. Without that nothing is known of it.
+            if (radio.firmware) firmware = radio.firmware;
+            if (radio.battery >= 0 && radio.state != forward::Info::Asleep) {
+                b.kind = PadBattery::Percent;
+                b.value = radio.battery;
+                b.charging = radio.charging;
+                b.full = radio.full;
+            }
+        } else if (h.batteryTick && !onRadio) {
+            continue;       // nothing to ask, and that was found out before
+        }
+        h.batteryTick = now;
+        if (!b.Same(d.battery) || firmware != d.firmware) {
+            if (!b.Same(d.battery)) {
+                const std::wstring text = b.kind == PadBattery::Percent ? Fmt(L"%d%%%s", b.value, b.full ? L"（已充满）" : b.charging ? L"（充电中）" : L"") :
+                    b.kind == PadBattery::Steps ? Fmt(L"%d/3", b.value) : L"读不到";
+                Log(L"电量: [%d] %s = %s", (int)i, d.name.c_str(), text.c_str());
+            }
+            d.battery = b;
+            d.firmware = firmware;
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 bool PadInput::Last(const GUID& instance, PadState& st) const

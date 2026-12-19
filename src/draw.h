@@ -49,6 +49,10 @@ public:
     void Chevron(float cx, float cy, bool up, Gdiplus::Color c);
     // A small figure, head and shoulders: what stands next to it is a player.
     void Person(float cx, float cy, Gdiplus::Color c);
+    // A battery, 21 wide and 10 high, its left end at x: filled as far as `fill` says (0..1).
+    void Cell(float x, float cy, float fill, Gdiplus::Color c);
+    // A small flash of lightning: what stands next to it is being charged.
+    void Bolt(float cx, float cy, Gdiplus::Color c);
     void Icon(HICON icon, float x, float y, float size);
 
     const Theme& t;

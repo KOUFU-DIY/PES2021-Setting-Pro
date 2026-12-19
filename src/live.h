@@ -76,6 +76,27 @@ public:
     // The devices the game currently holds. False when the game is not ready or cannot be read.
     bool ReadDevices(std::vector<GameDevice>& out);
 
+    // What the thread that writes a pad's input into the game needs (forward.h): the pad's record in the game's
+    // DirectInput layer, which holds the DirectInput device the game reads the pad through.
+    struct PadRecord {
+        uint64_t record = 0;
+        uint64_t device = 0;    // IDirectInputDevice8W*
+        uint64_t layer = 0;     // the layer the record belongs to
+    };
+    // The record of the pad with this device path. False when the game holds no such pad, or its list of devices
+    // is being changed right now. Never writes.
+    bool FindPadRecord(const std::wstring& path, PadRecord& out) const;
+    // Whether a record is still what FindPadRecord found: the game has not let go of the pad. Never writes.
+    bool PadRecordHolds(const PadRecord& r) const;
+    // Whether a thread of the game holds the lock of its list of devices at this moment: it may be taking a
+    // device out. True as well when that cannot be told. Never writes.
+    bool PadListBusy(const PadRecord& r) const;
+    // The game's process as it is opened here, where its executable is in it, and whether it can be written.
+    // The handle is this object's: it is gone with the next Open that finds another game, and with Close.
+    HANDLE Process() const { return process_; }
+    uint64_t Base() const { return base_; }
+    bool Writable() const { return writable_; }
+
     // The vibration the game wants on each controller right now: the two motor strengths (0..1) it hands to the
     // controller's pad every frame. An XInput pad gets both; a DirectInput pad gets nothing an Xbox-type pad
     // could use (doc/settings-protocol.md, section 7.6).
@@ -130,6 +151,9 @@ public:
     // The game's own switch for the vibration of all pads. The game keeps it twice - as a bit of the system data
     // and in the table that ReadVibration reads - and with both written it holds at once.
     bool SetVibration(bool on) const;
+    // The colour chosen for the home and for the away team on the radar: 0 = as the kits, 1..9 one of the game's
+    // nine colours. False when it cannot be read. Never writes.
+    bool ReadRadarColours(int colour[2]) const;
     // Which of its seven camera sets (sysdata.h) the game uses right now, 0..6. False when that cannot be told.
     bool ReadCameraPlace(int& place) const;
     // Gives a running match a change of the camera sets, so that it shows at once: what the match keeps of the
