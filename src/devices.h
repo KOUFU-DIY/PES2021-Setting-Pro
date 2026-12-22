@@ -119,6 +119,10 @@ struct Config {
     // The radar colours of both teams go back to "as the kits" whenever a match begins ("RadarReset=0|1"; the
     // switch is in the system settings window, the doing in gui.cpp). On where nothing was ever chosen.
     bool radarReset = true;
+    // When the pad of the player who paused a match is gone, the pause menu - which takes nobody else's input -
+    // is handed to controller 1, so that the match can go on (the doing is in gui.cpp). There is no switch for
+    // it in any window; only the file can switch it off ("PauseHandover=0"), and the program never writes it.
+    bool pauseHandover = true;
     std::wstring gameFolder;    // where the game was last seen running, to know what is installed there ("[Game] Folder=")
     std::vector<std::pair<uint16_t, uint16_t>> ignore;  // vid, pid (0xFFFF = any pid)
 

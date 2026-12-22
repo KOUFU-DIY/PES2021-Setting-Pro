@@ -315,6 +315,7 @@ void Config::Load()
     // On unless the file says otherwise: on a computer that never had this option it is on. (The file says so
     // from the first time anything is saved.)
     radarReset = GetPrivateProfileIntW(L"Options", L"RadarReset", 1, path.c_str()) != 0;
+    pauseHandover = GetPrivateProfileIntW(L"Options", L"PauseHandover", 1, path.c_str()) != 0;
     gameFolder = IniGet(path, L"Game", L"Folder");
 
     // "vid:pid" pairs in hex separated by blanks or commas; "*" matches any pid.

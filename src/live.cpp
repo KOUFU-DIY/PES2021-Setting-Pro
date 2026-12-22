@@ -118,6 +118,38 @@ const uint64_t kRowPersonal = 0x98;             // int32: the set of personal da
 const uint64_t kRowColumn = 0xA4;               // int32: where the pad stands: 0 = home, 1 = middle, 2 = away
 const size_t kRowSize = 0xA8;
 
+// The pause of a match (doc/settings-protocol.md, section 7.14). While a match is paused the pointer at this RVA
+// leads to a record of the pause. The pause menu is a window; every window belongs to one controller, and the
+// manager of the windows gives each controller's input to the windows of that controller only.
+const uint64_t kRvaPause = 0x37F47F0;
+const uint64_t kRvaPauseVtable = 0x2B3C170;     // what the record begins with
+const uint64_t kPauseBy = 0x10;                 // int32: the controller that paused, 0-based; -1 = none
+const uint64_t kPauseKind = 0x14;               // int32: 0 = the plain pause with its menu
+const uint64_t kRvaWindows = 0x36F9C10;         // pointer to the manager of the windows
+const uint64_t kRvaWindowsVtable = 0x27C1568;   // what it begins with
+const uint64_t kWindowsLists = 0x08;            // in it, for each of eight controllers: its windows (a WindowList)
+const uint64_t kWindowsFocus = 0xC8;            // ... and the window that gets its input (a WindowEntry)
+const uint64_t kRvaPauseMenuVtable = 0x25B3CF8; // what the pause menu begins with
+const uint64_t kWindowContext = 0x88;           // in a window: pointer to its context
+const uint64_t kContextPriority = 0x2C;         // in the context: int32
+const uint64_t kContextUser = 0x114;            // ... and int32: the controller the window belongs to
+const uint64_t kRvaInputManager = 0x37F0A58;    // pointer to the manager of the input devices
+const uint64_t kRvaInputManagerVtable = 0x2AC5B68;
+const uint64_t kInputUsers = 0x48;              // in it: begin and end of an array of pointers, one for each controller
+const size_t kMaxWindows = 64;                  // more windows than these on one controller: not what it is taken for
+
+#pragma pack(push, 1)
+struct WindowEntry {
+    uint64_t window;
+    int32_t priority;
+    uint32_t unused;
+};
+struct WindowList {         // a std::vector of WindowEntry
+    uint64_t begin, end, room;
+};
+#pragma pack(pop)
+static_assert(sizeof(WindowEntry) == 16 && sizeof(WindowList) == 24, "the windows of a controller as the game keeps them");
+
 #pragma pack(push, 1)
 struct SlotEntry {
     uint64_t device;        // pad object for device index i, 0 when none
@@ -1579,6 +1611,238 @@ bool LiveGame::ReadMatch(bool& running) const
     if (!base_ || !buildOk_ || !ReadValue(base_ + kRvaMatch, match)) return false;
     running = match != 0;
     return true;
+}
+
+// Everything the game keeps about whose the pause menu is, as it stands at one moment.
+struct LiveGame::PauseLook {
+    uint64_t record = 0;                // the record of the pause ...
+    int32_t by = -1, kind = 0;          // ... and what it says
+    uint64_t windows = 0;               // the manager of the windows
+    WindowList list[8] = {};            // each controller's windows ...
+    std::vector<WindowEntry> entries[8];
+    WindowEntry focus[8] = {};          // ... and the one of them that gets its input
+    int user = -1;                      // the controller that has the pause menu, 0-based; -1 unless all agrees on it
+    uint64_t menu = 0, context = 0;     // the pause menu and its context
+    int32_t priority = 0;
+    std::vector<uint64_t> users;        // the controllers as the manager of the input devices has them
+
+    // Whether the menu could be given to this controller: it has no window of its own, its list has room for
+    // one more (only the game can make a list longer), and the manager of the input devices knows it.
+    bool Room(int c) const
+    {
+        return c != user && entries[c].empty() && !focus[c].window && list[c].begin && list[c].room - list[c].end >= sizeof(WindowEntry) &&
+               (size_t)c < users.size() && users[c] != 0;
+    }
+};
+
+// Reads all of that. What comes back: nothing could be told; no pause; a pause without the pause menu in front;
+// something that is not as it is known (why says what); or the pause menu, with everything agreeing on whose it is.
+LiveGame::PauseFound LiveGame::LookAtPause(PauseLook& look, std::wstring& why) const
+{
+    look = PauseLook();
+    why.clear();
+    uint64_t vtable = 0;
+    if (!base_ || !buildOk_ || !ReadValue(base_ + kRvaPause, look.record)) return PauseUnread;
+    if (!look.record) return PauseNone;
+    // (A record that cannot be read is being made or taken away just now.)
+    if (!ReadValue(look.record, vtable) || vtable != base_ + kRvaPauseVtable || !ReadValue(look.record + kPauseBy, look.by) ||
+        !ReadValue(look.record + kPauseKind, look.kind))
+        return PauseUnread;
+    if (!ReadValue(base_ + kRvaWindows, look.windows) || !look.windows || !ReadValue(look.windows, vtable) ||
+        vtable != base_ + kRvaWindowsVtable || !Read(look.windows + kWindowsLists, look.list, sizeof look.list) ||
+        !Read(look.windows + kWindowsFocus, look.focus, sizeof look.focus)) {
+        why = L"游戏的菜单管理器读不到，或者不是预期的样子";
+        return PauseOdd;
+    }
+    for (int c = 0; c < 8; c++) {
+        const WindowList& l = look.list[c];
+        if (!l.begin && !l.end && !l.room) continue;        // this controller never had a window
+        const uint64_t bytes = l.end - l.begin;
+        if (!l.begin || l.end < l.begin || l.room < l.end || bytes % sizeof(WindowEntry) || bytes > kMaxWindows * sizeof(WindowEntry)) {
+            why = Fmt(L"控制器 %d 的窗口表看不懂", c + 1);
+            return PauseOdd;
+        }
+        look.entries[c].resize((size_t)(bytes / sizeof(WindowEntry)));
+        if (bytes && !Read(l.begin, look.entries[c].data(), (size_t)bytes)) {
+            why = Fmt(L"控制器 %d 的窗口表读不到", c + 1);
+            return PauseOdd;
+        }
+    }
+    // The pause menu: the window that gets a controller's input and begins with what a pause menu begins with.
+    int found = 0, u = -1;
+    for (int c = 0; c < 8; c++) {
+        if (!look.focus[c].window || !ReadValue(look.focus[c].window, vtable) || vtable != base_ + kRvaPauseMenuVtable) continue;
+        u = c;
+        found++;
+    }
+    if (!found) return PauseNoMenu;
+    if (found > 1) {
+        why = L"暂停菜单同时在几个控制器名下";
+        return PauseOdd;
+    }
+    look.menu = look.focus[u].window;
+    // It is to be that controller's only window, and nobody else's.
+    for (int c = 0; c < 8; c++) {
+        for (const WindowEntry& e : look.entries[c]) {
+            if (e.window != look.menu || c == u) continue;
+            why = Fmt(L"暂停菜单还在控制器 %d 的窗口表里", c + 1);
+            return PauseOdd;
+        }
+    }
+    if (look.entries[u].size() != 1 || look.entries[u][0].window != look.menu) {
+        why = Fmt(L"控制器 %d 名下不只有暂停菜单（有 %d 个窗口）", u + 1, (int)look.entries[u].size());
+        return PauseOdd;
+    }
+    int32_t user = -1;
+    if (!ReadValue(look.menu + kWindowContext, look.context) || !look.context || !ReadValue(look.context + kContextUser, user) ||
+        !ReadValue(look.context + kContextPriority, look.priority)) {
+        why = L"暂停菜单的上下文读不到";
+        return PauseOdd;
+    }
+    if (user != u) {
+        why = Fmt(L"暂停菜单自己记的是控制器 %d，菜单管理器里它在控制器 %d 名下", user + 1, u + 1);
+        return PauseOdd;
+    }
+    if (look.focus[u].priority != look.priority || look.entries[u][0].priority != look.priority) {
+        why = L"暂停菜单的优先级对不上";
+        return PauseOdd;
+    }
+    if (look.by != u) {
+        why = Fmt(L"暂停记录里是控制器 %d，暂停菜单在控制器 %d 名下", look.by + 1, u + 1);
+        return PauseOdd;
+    }
+    uint64_t input = 0, range[2] = {};
+    if (ReadValue(base_ + kRvaInputManager, input) && input && ReadValue(input, vtable) && vtable == base_ + kRvaInputManagerVtable &&
+        Read(input + kInputUsers, range, sizeof range) && range[0] && range[1] >= range[0] && range[1] - range[0] <= 64 * sizeof(uint64_t)) {
+        look.users.resize((size_t)((range[1] - range[0]) / sizeof(uint64_t)));
+        if (!look.users.empty() && !Read(range[0], look.users.data(), look.users.size() * sizeof(uint64_t))) look.users.clear();
+    }
+    look.user = u;
+    return PauseMenu;
+}
+
+bool LiveGame::ReadPause(Pause& p) const
+{
+    p = Pause();
+    PauseLook look;
+    std::wstring why;
+    const PauseFound found = LookAtPause(look, why);
+    if (found == PauseUnread) return false;
+    if (found == PauseNone) return true;
+    p.paused = true;
+    p.by = look.by >= 0 && look.by < 8 ? look.by : -1;
+    p.kind = look.kind;
+    if (found != PauseMenu || look.kind != 0) {
+        p.note = found == PauseNoMenu ? L"拿输入的窗口里没有暂停菜单" : found == PauseOdd ? why : L"不是普通的暂停";
+        return true;
+    }
+    p.menu = look.user;
+    for (int c = 0; c < 8; c++) p.room[c] = look.Room(c);
+    return true;
+}
+
+// The game moves a window from one controller to another itself (the side selection screen does it when its
+// controller is gone; the pause menu never does). What it does then is done here from outside: the window is
+// added to the windows of the new controller and made the one that gets its input, its context and the record
+// of the pause are given the new controller, and it is taken from the old one. Left out is what the game tells
+// the window about losing and getting the input - it had the input before and has it after.
+LiveGame::PauseHandover LiveGame::HandPause(int to, std::wstring& detail)
+{
+    typedef LONG(NTAPI * NtProcessCall)(HANDLE);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    NtProcessCall suspend = ntdll ? (NtProcessCall)GetProcAddress(ntdll, "NtSuspendProcess") : nullptr;
+    NtProcessCall resume = ntdll ? (NtProcessCall)GetProcAddress(ntdll, "NtResumeProcess") : nullptr;
+    detail.clear();
+    if (to < 0 || to > 7 || !process_ || !writable_ || !buildOk_ || !suspend || !resume) {
+        detail = L"游戏写不了";
+        return HandoverOdd;
+    }
+    // Looked at and written with the game held still, so that it is written into what was looked at. Nothing
+    // between suspend and resume may wait for the game.
+    if (suspend(process_) < 0) {
+        detail = L"停不住游戏";
+        return HandoverOdd;
+    }
+    PauseLook look;
+    PauseHandover result = HandoverOdd;
+    const PauseFound found = LookAtPause(look, detail);
+    const int from = look.user;
+    if (found == PauseUnread) {
+        detail = L"暂停记录读不到";
+    } else if (found == PauseNone) {
+        result = HandoverNotPaused;
+    } else if (found == PauseNoMenu) {
+        result = HandoverNoMenu;
+    } else if (found == PauseOdd) {
+        result = HandoverOdd;       // detail says what
+    } else if (look.kind != 0) {
+        result = HandoverNoMenu;
+        detail = Fmt(L"暂停方式 %d", look.kind);
+    } else if (to == from) {
+        result = HandoverSame;
+    } else if (!look.entries[to].empty() || look.focus[to].window) {
+        result = HandoverBusy;
+    } else if (!look.list[to].begin || look.list[to].room - look.list[to].end < sizeof(WindowEntry)) {
+        result = HandoverNoRoom;
+    } else if ((size_t)to >= look.users.size() || !look.users[to]) {
+        detail = Fmt(L"游戏的输入管理器里没有控制器 %d", to + 1);
+    } else {
+        const WindowEntry entry = { look.menu, look.priority, 0 };
+        const uint64_t targetEnd = look.list[to].end + sizeof entry, sourceEnd = look.list[from].begin, none = 0;
+        const int32_t user = to, zero = 0;
+        const uint64_t lists = look.windows + kWindowsLists, focus = look.windows + kWindowsFocus;
+        // After every one of these steps the menu is some controller's window: should a write not get there,
+        // what stands is still something the game can go on with.
+        const struct {
+            uint64_t at;
+            const void* bytes;
+            size_t size;
+        } steps[] = {
+            { look.list[to].end, &entry, sizeof entry },                    // one more window for the new controller ...
+            { lists + sizeof(WindowList) * to + offsetof(WindowList, end), &targetEnd, sizeof targetEnd },
+            { focus + sizeof(WindowEntry) * to + offsetof(WindowEntry, priority), &look.priority, sizeof look.priority },
+            { focus + sizeof(WindowEntry) * to, &look.menu, sizeof look.menu },             // ... which gets its input
+            { look.context + kContextUser, &user, sizeof user },            // the menu's own account of whose it is
+            { look.record + kPauseBy, &user, sizeof user },                 // who paused: what is opened from the menu asks here
+            { focus + sizeof(WindowEntry) * from, &none, sizeof none },     // and it is no longer the old controller's
+            { focus + sizeof(WindowEntry) * from + offsetof(WindowEntry, priority), &zero, sizeof zero },
+            { lists + sizeof(WindowList) * from + offsetof(WindowList, end), &sourceEnd, sizeof sourceEnd },
+        };
+        size_t done = 0;
+        while (done < _countof(steps) && Write(steps[done].at, steps[done].bytes, steps[done].size)) done++;
+        result = done == _countof(steps) ? HandedOver : HandoverFailed;
+        detail = Fmt(L"暂停菜单 %llX（优先级 %d）从控制器 %d 到控制器 %d，写了 %d/%d 处", (unsigned long long)look.menu, look.priority, from + 1, to + 1,
+            (int)done, (int)_countof(steps));
+    }
+    resume(process_);
+    if (result != HandedOver) return result;
+
+    // What stands there now, with the game running again.
+    PauseLook after;
+    std::wstring why;
+    const PauseFound now = LookAtPause(after, why);
+    if (now == PauseMenu && after.user == to && after.menu == look.menu && after.by == to && after.entries[from].empty() && !after.focus[from].window) {
+        detail += L"，读回一致";
+        return HandedOver;
+    }
+    detail += L"，读回不一致";
+    if (!why.empty()) detail += L"（" + why + L"）";
+    return HandoverFailed;
+}
+
+const wchar_t* LiveGame::HandoverText(PauseHandover r)
+{
+    switch (r) {
+    case HandedOver: return L"已交出";
+    case HandoverNotPaused: return L"游戏没有在暂停";
+    case HandoverNoMenu: return L"暂停菜单不在最前面（开着它的子菜单，或者不是普通的暂停）";
+    case HandoverSame: return L"暂停菜单本来就在这个控制器名下";
+    case HandoverBusy: return L"这个控制器自己开着别的菜单";
+    case HandoverNoRoom: return L"游戏里这个控制器没有空位了";
+    case HandoverOdd: return L"游戏里的数据和预期的不一样，没有改";
+    case HandoverFailed: return L"写进游戏没有成功";
+    }
+    return L"";
 }
 
 // Where the game's system data is. False when it is not there (yet), or when what stands where its options

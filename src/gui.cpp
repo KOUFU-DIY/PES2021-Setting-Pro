@@ -44,34 +44,41 @@ struct Rc {
     bool Has(float px, float py) const { return px >= x && px < x + w && py >= y && py < y + h; }
 };
 
-const float kClientW = 560, kClientH = 526;
-const Rc kListCard = { 12, 8, 536, 252 };
-const Rc kUpdate = { 12, 272, 132, 34 }, kUp = { 150, 272, 34, 34 }, kDown = { 188, 272, 34, 34 };
-const Rc kKeys = { 228, 272, 64, 34 };          // the buttons of the selected controller's pad, in a window of their own
-// "vibration": a label and one choice of three, at the right end of the same row
-const Rc kVibLabel = { 296, 272, 44, 34 }, kVib = { 348, 274, 200, 30 };
-Rc VibRect(int i) { return { kVib.x + 2 + i * 66, kVib.y + 2, 64, kVib.h - 4 }; }
-const Rc kKbd = { 12, 316, 200, 28 };           // switch and its label
-const Rc kPads = { 320, 314, 110, 32 };         // what is known about the pads and what is set for them, in a window of its own
-const Rc kHelp = { 438, 314, 110, 32 };         // what can be asked for on a pad, in a window of its own
-// The ways into what else can be set, each in a window of its own and each saying what is inside: the game's
-// settings file (display, keyboard, audio, online), the game's own system settings, the players' personal data.
-Rc EntryRect(int i) { return { 12 + i * (520.0f / 3 + 8), 354, 520.0f / 3, 44 }; }
-const Rc kGameCard = { 12, 408, 536, 50 }, kApply = { 330, 416, 72, 34 }, kAutoApply = { 414, 416, 128, 34 };
-const Rc kStatus = { 14, 464, 532, 38 };
-const Rc kFooter = { 14, 502, 532, 18 };        // the program's version at its right end, a link
-Rc RowRect(int n) { return { 18, 14.0f + (n - 1) * 30, 524, 28 }; }
+// From the top: the eight controllers, in a card that begins with a bar of what is done about the seats; the
+// ways into the other windows; the game (whether it runs and holds what is set here, with "apply"); what
+// happened last. (The user settled this arrangement on 2026-12-23, from drafts drawn for it.)
+const float kClientW = 560, kClientH = 480;
+const Rc kListCard = { 12, 8, 536, 292 };
+const float kBarY = 15;                         // the bar at the top of that card
+const Rc kUpdate = { 24, kBarY, 116, 28 }, kUp = { 146, kBarY, 30, 28 }, kDown = { 180, kBarY, 30, 28 };
+const Rc kKeys = { 216, kBarY, 60, 28 };        // the buttons of the selected controller's pad, in a window of their own
+const Rc kKbd = { 362, kBarY, 174, 28 };        // a switch with its label: controller 1 is the keyboard's
+const float kRowsTop = 54, kRowX = 18, kRowW = 524;
+Rc RowRect(int n) { return { kRowX, kRowsTop + (n - 1) * 30, kRowW, 28 }; }
 // In a row, after the pad's name and how it is connected: where the player stands that the controller has chosen
-// in the game; the dot and the words for the state of the pad, which for a pad in use is what is held on it; and
-// at the right end the pad's battery, when it tells.
-const float kPlayerX = 214, kStateDot = 380, kStateX = 392, kStateEnd = 540;
+// in the game (kPlayerOff from the row's left end); the dot and the words for the state of the pad, which for a
+// pad in use is what is held on it (the dot kStateOff before the row's right end); and at the right end the
+// pad's battery, when it tells.
+const float kPlayerOff = 196, kStateOff = 162;
+// The ways into the other windows, each saying what is inside: the pads (what is known about them and what is set
+// for them, the vibration among it), the game's settings file (display, keyboard, audio, online), the game's own
+// system settings, the players' personal data, and what can be asked for on a pad.
+const Rc kEntryRow = { 12, 308, 536, 46 };
+const int kEntries = 5;
+Rc EntryRect(int i)
+{
+    const float w = (kEntryRow.w - (kEntries - 1) * 8) / kEntries;
+    return { kEntryRow.x + i * (w + 8), kEntryRow.y, w, kEntryRow.h };
+}
+const Rc kGameCard = { 12, 362, 536, 50 }, kApply = { 340, 372, 72, 30 }, kAutoApply = { 420, 372, 124, 30 };
+const Rc kStatus = { 14, 418, 532, 38 };
+const Rc kFooter = { 14, 456, 532, 18 };        // the program's version at its right end, a link
 
 
 // Things that can be pointed at. 1..8 are the controller rows.
 enum {
-    E_NONE = 0, E_UPDATE = 20, E_UP, E_DOWN, E_KBD, E_APPLY, E_AUTOAPPLY, E_VERSION, E_KEYS, E_HELP, E_PADS,
-    E_VIB_OFF = 30, E_VIB_GAME, E_VIB_STRONG,       // in the order of Config::Vibration
-    E_SETTINGS = 40, E_SYSTEM, E_PLAYERS,           // in the order of EntryRect
+    E_NONE = 0, E_UPDATE = 20, E_UP, E_DOWN, E_KBD, E_APPLY, E_AUTOAPPLY, E_VERSION, E_KEYS,
+    E_PADS = 40, E_SETTINGS, E_SYSTEM, E_PLAYERS, E_HELP,      // in the order of EntryRect
 };
 enum { DotOff, DotOk, DotWarn };
 // The colours a team can have on the game's radar, by the number the game keeps.
@@ -136,6 +143,12 @@ struct App {
     bool playersConfirmed = false;      // that screen closed with the choice confirmed, and its match is not over yet
     bool wasChoosing = false, wasInMatch = false;       // at the last look: the screen was open; a match was running
     unsigned polls = 0;                 // counts the looks at the pads: some things are looked at every so many
+
+    // a paused match (see WatchPause)
+    LiveGame::Pause pause;              // the pause, as it was last seen
+    bool pausePads[8] = {};             // while the pause menu is open: the pad the game has on this controller is connected
+    ULONGLONG pauserGone = 0;           // since when the pad of the controller that has the pause menu has been gone; 0 while it is there
+    std::wstring handoverFailed;        // the situation in which handing the menu over did not work: not tried again while it lasts
 
     // a newer release of the program (release.h)
     bool releaseBusy = false;           // a look on GitHub is under way
@@ -410,6 +423,110 @@ void UpdatePlayers()
     if (who != g->playersLogged) Log(L"游戏里的玩家:%s", who.empty() ? L" 没有控制器入座" : who.c_str());
     g->playersLogged = who;
     Repaint();
+}
+
+// How long the pad of the player who has the pause menu has to be gone before the menu is handed over by itself:
+// a pad that drops out for a moment is back sooner.
+const ULONGLONG kPauseGrace = 2000;
+
+// On which controllers a pad is really there, as the game has them: the pad the game holds on the controller is
+// one this program sees connected. (What is set here may not have reached the game yet; and the game goes on
+// holding a pad on Bluetooth that was switched off.) False when the game cannot be read.
+bool PadsInGame(bool there[8])
+{
+    std::vector<LiveGame::GameDevice> devices;
+    if (!g->live.ReadDevices(devices)) return false;
+    std::fill(there, there + 8, false);
+    for (const LiveGame::GameDevice& d : devices) {
+        if (d.slot < 0 || d.slot > 7) continue;
+        for (const PadDevice& p : g->input.Devices())
+            if (SamePadPath(p.path, d.path)) there[d.slot] = true;
+    }
+    return true;
+}
+
+// Hands the pause menu to controller 1, because the pad of the player who has it is gone. pad: a pad is
+// connected on controller 1 (otherwise it is the keyboard's).
+bool HandPauseToFirst(bool pad)
+{
+    const int from = g->pause.menu;
+    std::wstring detail;
+    const LiveGame::PauseHandover r = g->live.HandPause(0, detail);
+    Log(L"暂停菜单: 控制器 %d 的手柄不在了，交给控制器 1: %s。%s", from + 1, LiveGame::HandoverText(r), detail.c_str());
+    if (r != LiveGame::HandedOver) {
+        SetStatus(Fmt(L"控制器 %d 的手柄断开了，暂停菜单没能交给控制器 1：%s。", from + 1, LiveGame::HandoverText(r)));
+        return false;
+    }
+    g->pauserGone = 0;
+    g->handoverFailed.clear();
+    LiveGame::Pause now;
+    if (g->live.ReadPause(now)) g->pause = now;
+    SetStatus(Fmt(L"控制器 %d 的手柄断开了：暂停菜单已交给控制器 1，%s。", from + 1, pad ? L"用它的手柄继续" : L"它没有手柄，用键盘继续"));
+    return true;
+}
+
+// A paused match. Looked at twice a second: who paused is shown in the window - and the pause menu takes the
+// input of that player's controller alone, so with his pad gone nobody could go on with the match. Then the menu
+// is handed to controller 1: that one always has somebody, be it with the keyboard. That writes into the running
+// game, and only that. (The option "PauseHandover", which only the file can set, switches it off.)
+void WatchPause()
+{
+    LiveGame::Pause now;
+    if (g->gameReady && !g->live.ReadPause(now)) return;       // cannot be told at this moment: as it was
+    const LiveGame::Pause was = g->pause;
+    g->pause = now;
+    bool changed = now.paused != was.paused || now.by != was.by || now.kind != was.kind || now.menu != was.menu ||
+                   memcmp(now.room, was.room, sizeof now.room) != 0;
+    if (now.paused != was.paused || now.by != was.by || now.kind != was.kind || (now.menu < 0) != (was.menu < 0) || now.note != was.note) {
+        if (!now.paused) Log(L"比赛: 暂停结束");
+        else if (now.menu >= 0) Log(L"比赛: 暂停着（控制器 %d，方式 %d），暂停菜单在最前面", now.by + 1, now.kind);
+        else Log(L"比赛: 暂停着（控制器 %d，方式 %d），暂停菜单交不了：%s", now.by + 1, now.kind, now.note.c_str());
+    }
+    if (!now.paused || now.menu < 0) {
+        changed = changed || g->pauserGone != 0;
+        g->pauserGone = 0;
+        g->handoverFailed.clear();
+        if (changed) Repaint();
+        return;
+    }
+
+    // The pause menu is open and takes the input of one controller. Is that controller's pad there?
+    bool there[8];
+    if (!PadsInGame(there)) {
+        if (changed) Repaint();
+        return;
+    }
+    changed = changed || memcmp(there, g->pausePads, sizeof there) != 0;
+    memcpy(g->pausePads, there, sizeof there);
+    const int user = now.menu;
+    if (changed) {
+        std::wstring pads;
+        for (int c = 0; c < 8; c++)
+            if (there[c]) pads += Fmt(L" %d", c + 1);
+        Log(L"暂停菜单: 归控制器 %d；控制器 1 %s；手柄在的控制器:%s", user + 1, user == 0 ? L"就是它" : now.room[0] ? L"接得了" : L"接不了",
+            pads.empty() ? L" 无" : pads.c_str());
+    }
+    // Gone is a pad that was there. Controller 1 without a pad is the keyboard's, whose player is there: its pad
+    // is gone only when the seat is kept for one that dropped out.
+    const bool gone = !there[user] && (user != 0 || !GuidIsNull(g->cur.hid[1].guid));
+    if (!gone) {
+        changed = changed || g->pauserGone != 0;
+        g->pauserGone = 0;
+        g->handoverFailed.clear();
+    } else if (!g->pauserGone) {
+        g->pauserGone = GetTickCount64();
+        changed = true;
+        Log(L"比赛: 暂停着，控制器 %d 的手柄不在了", user + 1);
+        // Controller 1 has the menu already: its player goes on with the keyboard, or with the pad when it is
+        // back. The window says so once; there is nothing to hand over.
+        if (user == 0) SetStatus(L"控制器 1 的手柄断开了：暂停菜单在 1 号，用键盘继续，或者等手柄连回来。");
+    }
+    if (changed) Repaint();
+    if (!gone || user == 0 || !g->cfg.pauseHandover || g->enumPending || GetTickCount64() - g->pauserGone < kPauseGrace) return;
+    // What did not work is not tried again every half second.
+    const std::wstring situation = Fmt(L"%lu|%d", g->live.Pid(), user);
+    if (situation == g->handoverFailed) return;
+    if (!HandPauseToFirst(there[0])) g->handoverFailed = situation;
 }
 
 // Writes a full snapshot into the log (the same content as the "diag" command).
@@ -886,8 +1003,7 @@ void Activate(int id)
     if (!Enabled(id)) return;
     static const struct { int id; const wchar_t* name; } kNames[] = {
         { E_UPDATE, L"更新所有手柄" }, { E_UP, L"上移" }, { E_DOWN, L"下移" }, { E_APPLY, L"应用" },
-        { E_KBD, L"开关:1号控制器留空" }, { E_AUTOAPPLY, L"开关:自动应用" },
-        { E_VIB_OFF, L"震动:不震动" }, { E_VIB_GAME, L"震动:原版" }, { E_VIB_STRONG, L"震动:加强" }, { E_VERSION, L"版本" },
+        { E_KBD, L"开关:1号控制器留空" }, { E_AUTOAPPLY, L"开关:自动应用" }, { E_VERSION, L"版本" },
         { E_KEYS, L"按键" }, { E_SETTINGS, L"游戏设置" }, { E_SYSTEM, L"系统设置" }, { E_PLAYERS, L"玩家资料" }, { E_HELP, L"快捷键" },
         { E_PADS, L"手柄" },
     };
@@ -919,15 +1035,6 @@ void Activate(int id)
         if (id == E_KBD) g->cfg.keyboardFirst = !g->cfg.keyboardFirst;
         if (id == E_AUTOAPPLY) g->cfg.live = !g->cfg.live;
         g->cfg.Save();
-        Repaint();
-        break;
-    case E_VIB_OFF:
-    case E_VIB_GAME:
-    case E_VIB_STRONG:
-        g->cfg.vibration = (Config::Vibration)(id - E_VIB_OFF);
-        g->cfg.Save();
-        ApplyVibration();
-        UpdateGame();
         Repaint();
         break;
     case E_VERSION:
@@ -969,8 +1076,8 @@ void DrawEntry(Canvas& c, const Rc& r, const wchar_t* title, const wchar_t* insi
     down = down && hot;
     c.Fill(r.x, r.y, r.w, r.h, 8, down ? t.btnDown : hot ? t.btnHover : t.btn);
     c.Stroke(r.x, r.y, r.w, r.h, 8, t.line);
-    c.Text(title, r.x + 14, r.y + 4, r.w - 28, 20, enabled ? t.text : t.mute);
-    c.Text(inside, r.x + 14, r.y + 23, r.w - 28, 16, t.mute, Canvas::Left, false, 8);
+    c.Text(title, r.x + 12, r.y + 5, r.w - 18, 20, enabled ? t.text : t.mute);
+    c.Text(inside, r.x + 12, r.y + 24, r.w - 18, 16, t.mute, Canvas::Left, false, 8);
 }
 
 const PadDevice* PadAt(const std::wstring& path);
@@ -1006,19 +1113,21 @@ std::wstring HoldText(const App::Press& p)
 
 // The player a controller has chosen in the game, in the row r of the list: the name of the personal data, and
 // after it the side - the team's short name with the colour of its kit. onColour: the row has a background.
-void DrawPlayer(Canvas& c, const Rc& r, const LiveGame::Players& players, int controller, bool onColour)
+// end: where it all has to end.
+void DrawPlayer(Canvas& c, const Rc& r, const LiveGame::Players& players, int controller, bool onColour, float end)
 {
     const Theme& t = c.t;
     const LiveGame::Players::Seat& seat = players.seat[controller];
     const bool chosen = seat.data >= 0;
     const std::wstring name = chosen ? seat.name : L"未选玩家";
+    const float left = r.x + kPlayerOff;
     const float w = std::min(100.0f, c.TextWidth(name, false, 8.5f) + 34);
-    c.Fill(kPlayerX, r.y + 4, w, 20, 10, onColour ? t.card : t.badge);
-    c.Person(kPlayerX + 12, r.y + 14, t.sub);
-    c.Text(name, kPlayerX + 20, r.y + 4, w - 24, 20, chosen ? t.text : t.mute, Canvas::Left, false, 8.5f);
+    c.Fill(left, r.y + 4, w, 20, 10, onColour ? t.card : t.badge);
+    c.Person(left + 12, r.y + 14, t.sub);
+    c.Text(name, left + 20, r.y + 4, w - 24, 20, chosen ? t.text : t.mute, Canvas::Left, false, 8.5f);
 
-    float x = kPlayerX + w + 9;
-    const float end = kStateDot - 8;        // where the dot of the pad's state stands
+    float x = left + w + 9;
+    if (x >= end) return;
     if (seat.side != 1 && seat.side != 2) {
         c.Text(L"未选边", x, r.y, end - x, r.h, t.mute, Canvas::Left, false, 8.5f);
         return;
@@ -1033,17 +1142,47 @@ void DrawPlayer(Canvas& c, const Rc& r, const LiveGame::Players& players, int co
     c.Text(!team.tag.empty() ? team.tag : seat.side == 1 ? L"主队" : L"客队", x, r.y, end - x, r.h, t.sub, Canvas::Left, false, 8.5f);
 }
 
+// The two bars that stand for "paused", in the colour of a warning: 10 high, their left end at x.
+void DrawPauseBars(Canvas& c, float x, float cy)
+{
+    c.Fill(x, cy - 5, 3.2f, 10, 1, c.t.warn);
+    c.Fill(x + 6.6f, cy - 5, 3.2f, 10, 1, c.t.warn);
+}
+
+// The card of the game: whether it runs and holds what is set here, "apply", and the switch that applies by itself.
+void DrawGame(Canvas& c)
+{
+    const Theme& t = c.t;
+    c.Fill(kGameCard.x, kGameCard.y, kGameCard.w, kGameCard.h, 10, t.card);
+    c.Stroke(kGameCard.x, kGameCard.y, kGameCard.w, kGameCard.h, 10, t.line);
+    const float left = kGameCard.x + 34, top = kGameCard.y, height = kGameCard.h;
+    c.Dot(kGameCard.x + 20, top + height / 2, 5, g->gameDot == DotOk ? t.live : g->gameDot == DotWarn ? t.warn : t.mute);
+    const float titleWidth = c.TextWidth(g->gameTitle, true);
+    c.Text(g->gameTitle, left, top, titleWidth + 12, height, t.text, Canvas::Left, true);
+    const float detailX = left + titleWidth + 14;
+    c.Text(g->gameDetail, detailX, top, kApply.x - 8 - detailX, height, t.sub);
+    DrawButton(c, kApply, L"应用", false, g->canApply, g->hover == E_APPLY, g->pressed == E_APPLY);
+    c.Toggle(kAutoApply.x + 4, kAutoApply.y + 5, g->cfg.live);
+    c.Text(L"自动应用", kAutoApply.x + 48, kAutoApply.y, kAutoApply.w - 48, kAutoApply.h, t.text);
+}
+
 void PaintMain(HDC dc)
 {
     Canvas c(dc, g->dpi, ThemeFor(g->dark), g->fontFamily);
     const Theme& t = c.t;
     c.Fill(0, 0, kClientW, kClientH, 0, t.win);
+    DrawGame(c);
 
     // the eight controllers
     c.Fill(kListCard.x, kListCard.y, kListCard.w, kListCard.h, 10, t.card);
     c.Stroke(kListCard.x, kListCard.y, kListCard.w, kListCard.h, 10, t.line);
+    // (Above them, in the same card, what is done about the seats: drawn further down.)
+    c.Fill(kListCard.x + 12, kRowsTop - 5.5f, kListCard.w - 24, 1, 0, t.line);
     for (int n = 1; n <= 8; n++) {
         const Rc r = RowRect(n);
+        // where things stand in the row
+        const float numberX = r.x + 10, nameX = r.x + 44, playerX = r.x + kPlayerOff;
+        const float stateDot = r.x + r.w - kStateOff, stateX = stateDot + 12, rowEnd = r.x + r.w - 2;
         const PadLabel& label = g->slotLabel[n - 1];
         const bool empty = GuidIsNull(g->cur.hid[n].guid);
         const bool on = !empty && label.attached, live = on && label.active, away = !empty && !label.attached;
@@ -1055,52 +1194,65 @@ void PaintMain(HDC dc)
 
         const std::wstring number = Fmt(L"%d", n);
         if (live) {
-            c.Fill(28, r.y + 3, 22, 22, 6, t.live);
-            c.Text(number, 28, r.y + 3, 22, 22, t.onLive, Canvas::Center, true, 8.5f);
+            c.Fill(numberX, r.y + 3, 22, 22, 6, t.live);
+            c.Text(number, numberX, r.y + 3, 22, 22, t.onLive, Canvas::Center, true, 8.5f);
         } else if (on) {
             // The badge colour is close to that of a selected row, where the badge takes the card colour instead.
-            c.Fill(28, r.y + 3, 22, 22, 6, selected ? t.card : t.badge);
-            c.Text(number, 28, r.y + 3, 22, 22, t.badgeText, Canvas::Center, true, 8.5f);
+            c.Fill(numberX, r.y + 3, 22, 22, 6, selected ? t.card : t.badge);
+            c.Text(number, numberX, r.y + 3, 22, 22, t.badgeText, Canvas::Center, true, 8.5f);
         } else {
-            if (selected) c.Fill(28, r.y + 3, 22, 22, 6, t.card);
-            c.Stroke(28, r.y + 3, 22, 22, 6, t.line);
-            c.Text(number, 28, r.y + 3, 22, 22, t.mute, Canvas::Center, false, 8.5f);
+            if (selected) c.Fill(numberX, r.y + 3, 22, 22, 6, t.card);
+            c.Stroke(numberX, r.y + 3, 22, 22, 6, t.line);
+            c.Text(number, numberX, r.y + 3, 22, 22, t.mute, Canvas::Center, false, 8.5f);
         }
 
         // Who plays on this controller in the game - also on one without a pad when it is on a side: the keyboard
         // is a player too.
         const bool played = Played(n);
-        if (played) DrawPlayer(c, r, g->players, n - 1, live || selected);
-        const float nameEnd = played ? kPlayerX - 6 : kStateDot - 10;       // where the name has to end
+        if (played) DrawPlayer(c, r, g->players, n - 1, live || selected, stateDot - 8);
+        const float nameEnd = played ? playerX - 6 : stateDot - 10;         // where the name has to end
+        // The player who paused the match: the pause menu waits for him alone. Where the dot of the pad's state
+        // stands, his row has two bars, and the words say "paused" unless they show what is held.
+        const bool paused = g->gameReady && g->pause.paused && g->pause.by == n - 1;
+        const auto mark = [&](float radius, Gdiplus::Color colour, bool hollow) {
+            if (paused) DrawPauseBars(c, stateDot - 4.9f, r.y + 14);
+            else c.Dot(stateDot, r.y + 14, radius, colour, hollow);
+        };
 
         if (empty) {
-            if (n == 1 && g->cfg.keyboardFirst) c.Text(L"留空 · 键盘玩家", 62, r.y, nameEnd - 62, r.h, t.mute);
-            else c.Text(g->bench.empty() ? L"空" : L"空 · 按键入座", kStateX, r.y, kStateEnd - kStateX, r.h, t.mute);
+            const bool keyboard = n == 1 && g->cfg.keyboardFirst;
+            if (keyboard) c.Text(L"留空 · 键盘玩家", nameX, r.y, nameEnd - nameX, r.h, t.mute);
+            if (paused) {
+                mark(0, t.warn, false);
+                c.Text(L"暂停中", stateX, r.y, rowEnd - stateX, r.h, t.warn);
+            } else if (!keyboard) {
+                c.Text(g->bench.empty() ? L"空" : L"空 · 按键入座", stateX, r.y, rowEnd - stateX, r.h, t.mute);
+            }
             continue;
         }
         const PadDevice* pad = on ? g->input.Find(g->cur.hid[n].guid) : nullptr;
         // The colour this controller's cursor has in the game: a short line under its number.
         if (on) {
             const uint32_t rgb = kCursorColours[n - 1];
-            c.Fill(32, r.y + 21, 14, 2.4f, 1.2f, Gdiplus::Color(255, (BYTE)(rgb >> 16), (BYTE)(rgb >> 8), (BYTE)rgb));
+            c.Fill(numberX + 4, r.y + 21, 14, 2.4f, 1.2f, Gdiplus::Color(255, (BYTE)(rgb >> 16), (BYTE)(rgb >> 8), (BYTE)rgb));
         }
         // The pad's name and, after it, how it is connected.
         const std::wstring name = ShortName(label.name);
         const wchar_t* link = pad ? LinkName(pad->link) : L"";
         const float tag = *link ? c.TextWidth(link, false, 7.5f) + 11 + 6 : 0;
         // (Text is drawn with some room at both ends, which the measured width does not have.)
-        const float nameWidth = std::min(c.TextWidth(name) + 10, nameEnd - 62 - tag);
-        c.Text(name, 62, r.y, nameWidth, r.h, live ? t.liveText : away ? t.sub : t.text);
-        if (*link) DrawPadTag(c, 62 + nameWidth, r.y + 14, link, pad->link == PadLink::Bluetooth ? t.text : t.sub);
+        const float nameWidth = std::min(c.TextWidth(name) + 10, nameEnd - nameX - tag);
+        c.Text(name, nameX, r.y, nameWidth, r.h, live ? t.liveText : away ? t.sub : t.text);
+        if (*link) DrawPadTag(c, nameX + nameWidth, r.y + 14, link, pad->link == PadLink::Bluetooth ? t.text : t.sub);
         // Its battery at the right end, when the pad tells; the state ends before that.
-        const float stateEnd = pad && pad->battery.kind != PadBattery::None ? DrawPadBattery(c, kStateEnd - 2, r.y + 14, pad->battery) - 6 : kStateEnd;
+        const float stateEnd = pad && pad->battery.kind != PadBattery::None ? DrawPadBattery(c, rowEnd - 2, r.y + 14, pad->battery) - 6 : rowEnd;
 
         const std::vector<KeyCap>& keys = g->slotKeys[n - 1];
         if (live && !keys.empty()) {
             // What is held, a key cap each: filled for a function of the game, hollow for a control that no
             // function uses. What does not fit is counted at the end.
-            c.Dot(kStateDot, r.y + 14, 4, t.live);
-            float x = kStateX;
+            mark(4, t.live, false);
+            float x = stateX;
             for (size_t i = 0; i < keys.size(); i++) {
                 const float w = std::max(20.0f, c.TextWidth(keys[i].text, !keys[i].free, 8) + 12);
                 // Room for the count is kept free, except by the last one.
@@ -1119,20 +1271,20 @@ void PaintMain(HDC dc)
             }
         } else if (live) {
             // Something is away from rest, but not far enough to count as held.
-            c.Dot(kStateDot, r.y + 14, 4, t.live);
-            c.Text(L"有输入", kStateX, r.y, stateEnd - kStateX, r.h, t.liveText);
+            mark(4, t.live, false);
+            c.Text(paused ? L"暂停中" : L"有输入", stateX, r.y, stateEnd - stateX, r.h, paused ? t.warn : t.liveText);
         } else if (on) {
-            c.Dot(kStateDot, r.y + 14, 4, t.sub);
-            c.Text(label.ignored ? L"已连接（虚拟）" : L"已连接", kStateX, r.y, stateEnd - kStateX, r.h, t.sub);
+            mark(4, t.sub, false);
+            c.Text(paused ? L"暂停中" : label.ignored ? L"已连接（虚拟）" : L"已连接", stateX, r.y, stateEnd - stateX, r.h, paused ? t.warn : t.sub);
         } else {
-            c.Dot(kStateDot, r.y + 14, 3.6f, t.mute, true);
-            c.Text(L"已断开，位置保留", kStateX, r.y, stateEnd - kStateX, r.h, t.mute);
+            mark(3.6f, t.mute, true);
+            c.Text(paused ? L"暂停中 · 已断开" : L"已断开，位置保留", stateX, r.y, stateEnd - stateX, r.h, paused ? t.warn : t.mute);
         }
         // A long press that is under way on this pad: a line along the bottom of its row fills up until it takes effect.
-        if (const App::Press* hold = pad ? HoldShown(&pad->path) : nullptr) c.Fill(26, r.y + 25, 508 * HoldProgress(*hold), 2, 1, t.live);
+        if (const App::Press* hold = pad ? HoldShown(&pad->path) : nullptr) c.Fill(r.x + 8, r.y + 25, (r.w - 16) * HoldProgress(*hold), 2, 1, t.live);
     }
 
-    // actions
+    // what is done about the seats
     DrawButton(c, kUpdate, L"更新所有手柄", true, true, g->hover == E_UPDATE, g->pressed == E_UPDATE);
     const struct { const Rc& r; int id; bool up; } arrows[] = { { kUp, E_UP, true }, { kDown, E_DOWN, false } };
     for (const auto& a : arrows) {
@@ -1141,47 +1293,20 @@ void PaintMain(HDC dc)
         c.Chevron(a.r.x + a.r.w / 2, a.r.y + a.r.h / 2, a.up, enabled ? t.glyph : t.mute);
     }
     DrawButton(c, kKeys, L"按键…", false, Enabled(E_KEYS), g->hover == E_KEYS, g->pressed == E_KEYS);
-
-    // vibration: one choice of three
-    c.Text(L"震动", kVibLabel.x, kVibLabel.y, kVibLabel.w, kVibLabel.h, t.sub, Canvas::Right);
-    c.Fill(kVib.x, kVib.y, kVib.w, kVib.h, 8, t.btn);
-    c.Stroke(kVib.x, kVib.y, kVib.w, kVib.h, 8, t.line);
-    static const wchar_t* const kVibNames[3] = { L"不震动", L"原版", L"加强" };
-    for (int i = 0; i < 3; i++) {
-        const Rc r = VibRect(i);
-        const int id = E_VIB_OFF + i;
-        const bool chosen = (int)g->cfg.vibration == i;
-        if (chosen) c.Fill(r.x, r.y, r.w, r.h, 6, g->pressed == id ? t.primaryDown : t.primary);
-        else if (g->hover == id) c.Fill(r.x, r.y, r.w, r.h, 6, g->pressed == id ? t.btnDown : t.btnHover);
-        c.Text(kVibNames[i], r.x, r.y, r.w, r.h, chosen ? t.onPrimary : t.text, Canvas::Center, chosen);
-    }
-
-    // options
     DrawSwitch(c, kKbd, L"1 号留空（键盘玩家）", g->cfg.keyboardFirst);
-    DrawButton(c, kPads, L"手柄…", false, true, g->hover == E_PADS, g->pressed == E_PADS);
-    DrawButton(c, kHelp, L"快捷键…", false, true, g->hover == E_HELP, g->pressed == E_HELP);
 
-    // the ways into the other settings
-    static const struct { int id; const wchar_t* title; const wchar_t* inside; } kEntries[3] = {
-        { E_SETTINGS, L"游戏设置…", L"显示 · 键盘 · 音频 · 在线" },
-        { E_SYSTEM, L"系统设置…", L"比赛画面 · 声音 · 镜头" },
-        { E_PLAYERS, L"玩家资料…", L"32 套个人数据" },
+    // the ways into the other windows
+    static const struct { const wchar_t* title; const wchar_t* inside; } kEntryText[kEntries] = {
+        { L"手柄…", L"震动 · 灯光" },
+        { L"游戏设置…", L"显示 · 键盘" },
+        { L"系统设置…", L"画面 · 镜头" },
+        { L"玩家资料…", L"32 套数据" },
+        { L"快捷键…", L"手柄上操作" },
     };
-    for (int i = 0; i < 3; i++)
-        DrawEntry(c, EntryRect(i), kEntries[i].title, kEntries[i].inside, Enabled(kEntries[i].id), g->hover == kEntries[i].id,
-            g->pressed == kEntries[i].id);
-
-    // the game
-    c.Fill(kGameCard.x, kGameCard.y, kGameCard.w, kGameCard.h, 10, t.card);
-    c.Stroke(kGameCard.x, kGameCard.y, kGameCard.w, kGameCard.h, 10, t.line);
-    c.Dot(32, kGameCard.y + 25, 5, g->gameDot == DotOk ? t.live : g->gameDot == DotWarn ? t.warn : t.mute);
-    const float titleWidth = c.TextWidth(g->gameTitle, true);
-    c.Text(g->gameTitle, 46, kGameCard.y, titleWidth + 12, kGameCard.h, t.text, Canvas::Left, true);
-    const float detailX = 46 + titleWidth + 14;
-    c.Text(g->gameDetail, detailX, kGameCard.y, kApply.x - 8 - detailX, kGameCard.h, t.sub);
-    DrawButton(c, kApply, L"应用", false, g->canApply, g->hover == E_APPLY, g->pressed == E_APPLY);
-    c.Toggle(kAutoApply.x + 4, kAutoApply.y + 7, g->cfg.live);
-    c.Text(L"自动应用", kAutoApply.x + 48, kAutoApply.y, kAutoApply.w - 48, kAutoApply.h, t.text);
+    for (int i = 0; i < kEntries; i++) {
+        const int id = E_PADS + i;
+        DrawEntry(c, EntryRect(i), kEntryText[i].title, kEntryText[i].inside, Enabled(id), g->hover == id, g->pressed == id);
+    }
 
     // What happened last - or, while a player holds up or down with LT and "back", what comes of letting go and of holding on.
     const App::Press* hold = HoldShown();
@@ -1238,14 +1363,12 @@ int HitMain(float x, float y)
         if (RowRect(n).Has(x, y)) return n;
     const struct { const Rc& r; int id; } parts[] = {
         { kUpdate, E_UPDATE }, { kUp, E_UP }, { kDown, E_DOWN }, { kKbd, E_KBD },
-        { kApply, E_APPLY }, { kAutoApply, E_AUTOAPPLY }, { kKeys, E_KEYS }, { kHelp, E_HELP }, { kPads, E_PADS },
+        { kApply, E_APPLY }, { kAutoApply, E_AUTOAPPLY }, { kKeys, E_KEYS },
     };
     for (const auto& p : parts)
         if (p.r.Has(x, y)) return p.id;
-    for (int i = 0; i < 3; i++) {
-        if (VibRect(i).Has(x, y)) return E_VIB_OFF + i;
-        if (EntryRect(i).Has(x, y)) return E_SETTINGS + i;
-    }
+    for (int i = 0; i < kEntries; i++)
+        if (EntryRect(i).Has(x, y)) return E_PADS + i;
     if (g->versionLink.Has(x, y)) return E_VERSION;
     return E_NONE;
 }
@@ -2086,6 +2209,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (++g->polls % 10 == 0) {
                 UpdatePlayers();
                 WatchMatch();
+                WatchPause();
             }
             // Every five seconds: is a pad's battery due to be asked for again?
             if (g->polls % 100 == 0 && !g->enumPending) WatchBatteries(false);

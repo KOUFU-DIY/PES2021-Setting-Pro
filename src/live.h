@@ -140,6 +140,40 @@ public:
     // over. False when that cannot be told (the memory cannot be read) - which is not "no match". Never writes.
     bool ReadMatch(bool& running) const;
 
+    // A pause of the match. While it lasts the game has a record of it that names the controller that paused,
+    // and the pause menu takes the input of that controller alone: should its pad be gone, nobody can go on
+    // (doc/settings-protocol.md, section 7.14).
+    struct Pause {
+        bool paused = false;        // a match is paused
+        int by = -1;                // the controller that paused, 0-based; -1 when the game names none of the eight
+        int kind = 0;               // 0 = the plain pause with its menu; the game has others (the game plan, the sides ...)
+        int menu = -1;              // the controller the pause menu belongs to, 0-based - when it is the plain pause,
+                                    // its menu is in front with nothing opened from it, and all that the game keeps
+                                    // about whose it is agrees. -1 otherwise.
+        bool room[8] = {};          // with a menu: the menu could be handed to this controller (see HandPause)
+        std::wstring note;          // paused without a menu: why there is none, for the log
+    };
+    // Reads it from the game opened by Open(). False when it cannot be told. Never writes.
+    bool ReadPause(Pause& p) const;
+
+    enum PauseHandover {
+        HandedOver,             // done, and read back as it should be
+        HandoverNotPaused,      // no match is paused
+        HandoverNoMenu,         // paused, but not with the plain pause menu in front
+        HandoverSame,           // the menu is that controller's already
+        HandoverBusy,           // that controller has a window of its own open
+        HandoverNoRoom,         // its list of windows has no room for one more: only the game itself can make room
+        HandoverOdd,            // something is not as it is known, or cannot be read or written: nothing was written
+        HandoverFailed,         // a write did not get there, or what was written is not what is read back
+    };
+    // Hands the pause menu to another controller (0-based), which the game itself never does: the menu is put
+    // among that controller's windows and made the one that gets its input, the menu and the record of the pause
+    // are told whose it is now, and it is taken from the controller that had it. Only ever for something the user
+    // asked for or switched on. Everything is looked at first, with the game held still, and nothing is written
+    // unless all of it is as it is known. detail: what was found and done, for the log.
+    PauseHandover HandPause(int to, std::wstring& detail);
+    static const wchar_t* HandoverText(PauseHandover r);
+
     // The game's system data (doc/system-save-protocol.md): what it keeps in memory of its system save - the
     // options of its own "system settings" and the 32 sets of personal data. The first kSystemSize bytes
     // (gamesave.h) are what goes into the save, and what is read and written here.
@@ -212,6 +246,9 @@ private:
     void ReadBound(bool bound[8]) const;
     bool SystemAt(uint64_t& sys) const;
     bool FindMatchCamera(uint64_t camera[2], uint64_t view[2], bool& running) const;
+    struct PauseLook;
+    enum PauseFound { PauseUnread, PauseNone, PauseNoMenu, PauseOdd, PauseMenu };
+    PauseFound LookAtPause(PauseLook& look, std::wstring& why) const;
 
     HANDLE process_ = nullptr;
     DWORD pid_ = 0;
