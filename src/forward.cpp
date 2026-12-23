@@ -777,7 +777,7 @@ void Radio::Run()
 
     ds5::Pad pad;
     bool wentDown = false;      // while the pad is not open: its link was seen down ...
-    ULONGLONG upSince = 0;      // ... and up again from then on
+    ULONGLONG upSince = 0;      // ... and up again from then on, half a second of which has to pass
     // DirectInput holds what the pad last reported the short way - also when a Radio before this one left the pad
     // in the full format.
     bool stale = Inherit(path_, wentDown);
@@ -791,7 +791,10 @@ void Radio::Run()
     bool silent = false;        // it has sent none for half a second, and its controls were written as let go
     ULONGLONG asked = 0;        // when its link was last looked at for that
     int shortTakes = 0;         // times in a row it was opened and went on reporting the short way
+    int vainTakes = 0;          // times in a row it was opened for nothing: it did not answer, or its device was gone
     ULONGLONG notBefore = 0;    // when it may be opened again after that
+    ULONGLONG deadSince = 0;    // since when reading it fails outright (which is not: no report in time)
+    ULONGLONG nextSame = 0;     // when it is next looked at whether the game's controller still reads `target`
     unsigned cycle = 0;
     Info info;
     Info::State said = Info::Idle;
@@ -806,6 +809,27 @@ void Radio::Run()
         quickUntil = now + 1000;
         away = Info::NotHeld;
         awayWhy.clear();
+    };
+
+    // Nobody holds anything any more - neither here nor in the game.
+    const auto rest = [&] {
+        joy = AtRest();
+        if (found && !game.PadListBusy(target.record) && Holds(game, target) && Write(target, joy)) {
+            written = joy;
+            haveWritten = true;
+        }
+    };
+    // The pad was opened for nothing. It is tried again by the next round, but after three times in a row only
+    // when a while has passed.
+    const auto inVain = [&](ULONGLONG now, const std::wstring& what) {
+        pad.Close();
+        if (++vainTakes < 3) {
+            Log(L"蓝牙转发: %s：马上重新打开", what.c_str());
+            return;
+        }
+        Log(L"蓝牙转发: %s：连着三次了，10 秒后再试", what.c_str());
+        vainTakes = 0;
+        notBefore = now + 10000;
     };
 
     // Says what is going on: to the rest of the program, and to the log when it is news.
@@ -836,6 +860,17 @@ void Radio::Run()
             away = Info::NoGame;
             awayWhy.clear();
         }
+        if (found && now >= nextSame) {
+            // The game can come to hold the pad twice (LiveGame::MarkSpares). What is written has to be the
+            // device the controller reads: when that is the other one now, the place is looked for anew.
+            nextSame = now + 1000;
+            LiveGame::PadRecord record;
+            if (game.FindPadRecord(path_, record) && record.record != target.record.record) {
+                Log(L"蓝牙转发: 控制器现在用的是游戏给这只手柄开的另一个设备：改写那一个");
+                if (pad.IsOpen() && !game.PadListBusy(target.record) && Holds(game, target)) Write(target, AtRest());
+                lost(now);
+            }
+        }
         if (!found && now >= nextLook) {
             nextLook = now + (now < quickUntil ? 50 : 1000);
             found = Attach(game, path_, target, away, awayWhy);
@@ -851,15 +886,15 @@ void Radio::Run()
             // It is opened - which makes it report the full way - only once its input can be written into the
             // game. Until then the game reads it by itself.
             const bool up = LinkUp(address, node);
-            if (stale) {
-                // DirectInput gets real reports again once the pad has been off and on.
-                if (!up) {
-                    wentDown = true;
-                    upSince = 0;
-                } else if (wentDown) {
-                    if (!upSince) upSince = now;
-                    else if (now - upSince >= 500) stale = taken = wentDown = false;
-                }
+            // Once it has been off and on, DirectInput gets real reports from it again. It is left alone for the
+            // first half second: a pad that is asked too early does not answer, and Windows may be about to take
+            // its device away and set it up anew.
+            if (!up) {
+                wentDown = true;
+                upSince = 0;
+            } else if (wentDown) {
+                if (!upSince) upSince = now;
+                else if (now - upSince >= 500) stale = taken = wentDown = false;
             }
             // (No game: that is only worth saying of a pad that waits for one in the full format.)
             Info::State state = found ? Info::Idle : away == Info::NoGame && !taken ? Info::Idle : away;
@@ -870,8 +905,12 @@ void Radio::Run()
             } else if (found && now < notBefore) {
                 state = Info::Failed;
                 why = L"手柄没有换成完整格式";
-            } else if (found) {
-                if (pad.Open(path_, true) && pad.CanSend()) {
+            } else if (found && !wentDown) {
+                const bool opened = pad.Open(path_, true) && pad.CanSend();
+                // Opening asks the pad for its firmware, which is what makes it report the full way. One that did
+                // not answer but reports the full way has changed all the same.
+                ds5::State first;
+                if (opened && (pad.Answered() || (pad.Read(first, 100) && pad.lastReport == 0x31))) {
                     taken = stale = true;
                     wentDown = false;
                     upSince = 0;
@@ -880,6 +919,7 @@ void Radio::Run()
                     told.letGo = wants.letGo;
                     heard = asked = GetTickCount64();
                     silent = false;
+                    deadSince = 0;
                     haveWritten = false;
                     joy = AtRest();
                     info.firmware = pad.Firmware();
@@ -887,9 +927,15 @@ void Radio::Run()
                     tell(Info::Forwarding, L"");
                     continue;
                 }
-                state = Info::Failed;
-                why = Fmt(L"错误 %lu", pad.lastError);
-                pad.Close();
+                if (opened) {
+                    // It has only just come back, or Windows is setting its device up anew (the handles opened
+                    // here are dead then). It is not taken, and the game goes on reading it by itself.
+                    inVain(now, L"手柄没有回答，没有接管");
+                } else {
+                    state = Info::Failed;
+                    why = Fmt(L"错误 %lu", pad.lastError);
+                    pad.Close();
+                }
             }
             tell(state, why);
             if (WaitForSingleObject(stop_, 300) == WAIT_OBJECT_0) break;
@@ -941,17 +987,34 @@ void Radio::Run()
         // ---- what the pad reports
         ds5::State st;
         if (!pad.Read(st, 50)) {
-            // (A read that fails at once - the pad's device is in a bad way - is not tried again at full speed.)
-            if (pad.lastError != WAIT_TIMEOUT && WaitForSingleObject(stop_, 20) == WAIT_OBJECT_0) break;
+            // A read that fails outright, not for want of a report: the pad's device is in a bad way. When that
+            // goes on the handles are dead: Windows took the device away. With the pad still connected it has set
+            // the device up anew, and the next round opens that one.
+            const bool outright = pad.lastError != WAIT_TIMEOUT && pad.lastError != ERROR_INVALID_DATA;
+            if (!outright) deadSince = 0;
+            else if (!deadSince) deadSince = now;
+            else if (now - deadSince >= 300) {
+                const DWORD error = pad.lastError;
+                deadSince = 0;
+                rest();
+                if (LinkUp(address, node)) {
+                    inVain(now, Fmt(L"读不了手柄（错误 %lu），Windows 重建了它的设备", error));
+                    tell(Info::Idle, L"");
+                } else {
+                    pad.Close();
+                    wentDown = true;
+                    upSince = 0;
+                    tell(Info::Asleep, L"");
+                }
+                continue;
+            }
+            // (Nor is it tried again at full speed.)
+            if (outright && WaitForSingleObject(stop_, 20) == WAIT_OBJECT_0) break;
             const ULONGLONG quiet = GetTickCount64() - heard;
             if (quiet >= 500 && !silent) {
                 // Half a second without a report: the pad is gone, and nobody holds anything.
                 silent = true;
-                joy = AtRest();
-                if (found && !game.PadListBusy(target.record) && Holds(game, target) && Write(target, joy)) {
-                    written = joy;
-                    haveWritten = true;
-                }
+                rest();
                 Log(L"蓝牙转发: 半秒没有收到手柄的报告，按键和摇杆已经写成全部松开");
                 tell(info.state, info.why);
             }
@@ -969,6 +1032,7 @@ void Radio::Run()
         }
         heard = GetTickCount64();
         silent = false;
+        deadSince = 0;
         if (pad.lastReport != 0x31) {
             // The short report: the pad has been off and on again, and DirectInput reads it by itself. It is
             // taken again by the next round - by being opened anew, which is what makes it change - if the game
@@ -988,7 +1052,7 @@ void Radio::Run()
             tell(Info::Idle, L"");
             continue;
         }
-        shortTakes = 0;
+        shortTakes = vainTakes = 0;
         reports++;
         joy = FromPad(st);
         if (st.battery >= 0) {

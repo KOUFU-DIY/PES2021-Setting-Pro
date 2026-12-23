@@ -454,7 +454,8 @@ std::vector<PadDevice> StillThere(const std::vector<PadDevice>& listed, bool& go
 // The table the game has to hold so that every attached pad of `file` lands on its controller.
 // DirectInput numbers pads of one model by position, so the GUID the game got when it opened a pad can differ
 // from the GUID a fresh enumeration gives the same pad now. The pad's device path does not change, so the
-// game's own GUID is looked up by path.
+// game's own GUID is looked up by path. (Of two devices the game holds for one pad, the one in use counts: see
+// MarkSpares.)
 SettingsData LiveGame::Translate(const SettingsData& file, const std::vector<PadDevice>& attached, const std::vector<GameDevice>& game,
                                  ApplyResult* info) const
 {
@@ -466,7 +467,7 @@ SettingsData LiveGame::Translate(const SettingsData& file, const std::vector<Pad
         attachedSlot[n] = true;
         const GameDevice* held = nullptr;
         for (const GameDevice& g : game)
-            if (g.hasGuid && SamePath(g.path, pad->path)) held = &g;
+            if (g.hasGuid && !g.spare && SamePath(g.path, pad->path)) held = &g;
         if (!held) {
             if (info) info->missing[n - 1] = true;
             // The game may hold another pad under exactly this GUID (an older numbering). Then it will not open
@@ -513,7 +514,7 @@ int WantedDevice(const SettingsData& file, int n, const std::vector<PadDevice>& 
     if (!pad) return -1;
     int device = -1;
     for (const LiveGame::GameDevice& g : game)
-        if (g.hasGuid && g.connected && SamePath(g.path, pad->path)) device = g.index;
+        if (g.hasGuid && g.connected && !g.spare && SamePath(g.path, pad->path)) device = g.index;
     return device;
 }
 
@@ -548,9 +549,12 @@ bool Leaving(const LiveGame::GameDevice& g, const std::vector<PadDevice>& attach
 // GUID left on the controller of a pad that was just unplugged draws the next pad that happens to get it onto
 // that controller. A pad with a private GUID does neither; which controller a pad of such a model belongs to
 // is settled by this tool alone, by the pad's device path. See RenameDevices.
+// Not the spare of two devices the game holds for one pad (LiveGame::MarkSpares): it is on no controller, and
+// its real GUID in the books is what keeps the game from opening the pad yet another time. Should it ever stand
+// in the way of another pad, it is renamed then (Apply).
 bool WantsPrivateName(const LiveGame::GameDevice& g, const std::vector<PadDevice>& attached)
 {
-    if (!g.hasGuid || g.path.empty() || PrivateGuid(g.guid)) return false;
+    if (!g.hasGuid || g.path.empty() || g.spare || PrivateGuid(g.guid)) return false;
     for (const PadDevice& d : attached)
         if (SamePath(d.path, g.path)) return RegistryModelCount(d.instance) > 1;
     return false;
@@ -948,7 +952,7 @@ bool LiveGame::ReadDeviceMap(std::vector<MapEntry>& out) const
 }
 
 // Makes room for pads the game refuses to open because another pad's entry carries their GUID (see section 7.3.6
-// of the protocol notes): each pad in `holders` (device paths) gets a private GUID in the game's books.
+// of the protocol notes): each device in `holders` gets a private GUID in the game's books.
 // Under a brief suspension of the game, at a moment when no thread is inside the pad manager or holds the lock
 // of the device map and the map is consistent, four copies of the GUID are replaced: the key of the pad's map
 // entry, the copy in its device record, the GUID of the controller slot the pad is bound to, and that
@@ -958,7 +962,7 @@ bool LiveGame::ReadDeviceMap(std::vector<MapEntry>& out) const
 // Returns the number of pads renamed; 0 when nothing was done (and nothing written); -1 when a write failed.
 // With 0, `busy` says that it was only because the game was in the middle of something every time, and `broken`
 // that the game's books are not laid out the way this tool knows them.
-int LiveGame::RenameDevices(const std::vector<std::wstring>& holders, bool& busy, bool& broken)
+int LiveGame::RenameDevices(const std::vector<Holder>& holders, bool& busy, bool& broken)
 {
     busy = broken = false;
     int unreadable = 0;
@@ -997,16 +1001,17 @@ int LiveGame::RenameDevices(const std::vector<std::wstring>& holders, bool& busy
             if (!locked && !readable && ++unreadable >= 5) broken = true;
             busy = !broken && !readable;
             if (readable && Read(begin, table.data(), count * sizeof(SlotEntry)) && ReadValue(base_ + kRvaSettings, mem)) {
-                for (const std::wstring& holder : holders) {
+                for (const Holder& holder : holders) {
                     for (size_t k = 0; k < map.size(); k++) {
                         MapEntry& e = map[k];
+                        if (e.record != holder.record) continue;
                         uint64_t vtable = 0;
                         GUID own = {};
                         if (!e.record || !ReadValue(e.record, vtable) || vtable != base_ + kRvaPadRecordVtable) continue;
                         if (!ReadValue(e.record + kRecordGuid, own) || !GuidEq(own, e.key)) continue;
-                        if (!SamePath(ReadPathAt(e.record + kRecordGuid + kPadPathAfterGuid), holder)) continue;
+                        if (!SamePath(ReadPathAt(e.record + kRecordGuid + kPadPathAfterGuid), holder.path)) continue;
                         Change c;
-                        c.path = holder;
+                        c.path = holder.path;
                         c.node = e.node;
                         c.record = e.record;
                         c.from = e.key;
@@ -1091,8 +1096,8 @@ LiveGame::ApplyResult LiveGame::Apply(const SettingsData& file, ApplyMode mode, 
             r.conflictWith[n] = now.conflictWith[n];
         }
     };
-    // Gives the pads at these device paths private GUIDs in the game's books. False when a write failed.
-    auto giveNames = [&](const std::vector<std::wstring>& holders, int& renamed) {
+    // Gives these devices private GUIDs in the game's books. False when a write failed.
+    auto giveNames = [&](const std::vector<Holder>& holders, int& renamed) {
         renamed = 0;
         if (holders.empty() || namesFail_) return true;
         bool busy = false, broken = false;
@@ -1122,9 +1127,9 @@ LiveGame::ApplyResult LiveGame::Apply(const SettingsData& file, ApplyMode mode, 
 
     // First of all, every pad that wants one gets its private GUID (see WantsPrivateName).
     {
-        std::vector<std::wstring> holders;
+        std::vector<Holder> holders;
         for (const GameDevice& g : game)
-            if (WantsPrivateName(g, attached)) holders.push_back(g.path);
+            if (WantsPrivateName(g, attached)) holders.push_back({ g.path, g.record });
         int renamed = 0;
         if (!giveNames(holders, renamed)) return r;
     }
@@ -1137,7 +1142,7 @@ LiveGame::ApplyResult LiveGame::Apply(const SettingsData& file, ApplyMode mode, 
     // books, then the game is told about the missing pads again. A pad that got in that way holds a real GUID
     // itself and can be in the way of the next one, so this goes round for as long as something comes of it.
     for (int round = 0; round < 4; round++) {
-        std::vector<std::wstring> holders;
+        std::vector<Holder> holders;
         bool waiting = false;       // there is a connected pad of the table that the game does not hold
         for (int n = 1; n <= 8; n++) {
             const PadDevice* pad = r.missing[n - 1] ? FindPad(attached, file.hid[n].guid) : nullptr;
@@ -1154,8 +1159,8 @@ LiveGame::ApplyResult LiveGame::Apply(const SettingsData& file, ApplyMode mode, 
                     continue;
                 }
                 bool noted = false;
-                for (const std::wstring& h : holders) noted = noted || SamePath(h, g.path);
-                if (!noted && pad->vid == holder->vid && pad->pid == holder->pid) holders.push_back(g.path);
+                for (const Holder& h : holders) noted = noted || h.record == g.record;
+                if (!noted && pad->vid == holder->vid && pad->pid == holder->pid) holders.push_back({ g.path, g.record });
             }
         }
         if (!waiting) break;
@@ -1441,15 +1446,22 @@ int LiveGame::ResetBindings(const SettingsData& file, bool keepGuidMode)
 bool LiveGame::ReadDevices(std::vector<GameDevice>& out)
 {
     out.clear();
-    if (Open() != Ready) return false;
+    return Open() == Ready && ReadDeviceTable(out);
+}
+
+// The devices in the pad manager's table, with the spares among them marked.
+bool LiveGame::ReadDeviceTable(std::vector<GameDevice>& out) const
+{
+    out.clear();
     uint64_t manager = 0, begin = 0, end = 0;
     if (!ReadValue(base_ + kRvaPadManager, manager) || !manager || !ReadValue(manager + kMgrSlotsBegin, begin) ||
         !ReadValue(manager + kMgrSlotsEnd, end) || !SlotTableSane(begin, end))
         return false;
-    const uint64_t count = (end - begin) / sizeof(SlotEntry);
-    for (uint64_t i = 0; i < count; i++) {
-        SlotEntry e = {};
-        if (!ReadValue(begin + i * sizeof e, e)) return false;
+    const size_t count = (size_t)((end - begin) / sizeof(SlotEntry));
+    std::vector<SlotEntry> table(count);
+    if (count && !Read(begin, table.data(), count * sizeof(SlotEntry))) return false;
+    for (size_t i = 0; i < count; i++) {
+        const SlotEntry& e = table[i];
         if (!e.device) continue;
         GameDevice d;
         d.index = (int)i;
@@ -1457,22 +1469,41 @@ bool LiveGame::ReadDevices(std::vector<GameDevice>& out)
         uint64_t guidAt = 0;
         uint8_t connected = 0;
         // The pad object points at +0x20 to its instance GUID, which is followed (at +0x20 from there) by the
-        // device path; a "connected" byte is at +0x78.
+        // device path; a "connected" byte is at +0x78. The GUID it points at is the one in the device's record
+        // in the DirectInput layer.
         d.hasGuid = ReadValue(e.device + kPadGuidPtr, guidAt) && guidAt && ReadValue(guidAt, d.guid);
         if (d.hasGuid) {
-            wchar_t path[MAX_PATH] = L"";
-            // The string may end close to the end of a memory block: read as much as there is.
-            for (size_t chars = MAX_PATH - 1; chars >= 32; chars /= 2) {
-                if (Read(guidAt + kPadPathAfterGuid, path, chars * sizeof(wchar_t))) break;
-                path[0] = 0;
-            }
-            path[MAX_PATH - 1] = 0;
-            d.path = path;
+            d.record = guidAt - kRecordGuid;
+            d.path = ReadPathAt(guidAt + kPadPathAfterGuid);
+            for (size_t c = 0; c < count && c < 8; c++) d.named = d.named || GuidEq(table[c].guid, d.guid);
         }
         d.connected = ReadValue(e.device + kPadConnected, connected) && connected != 0;
         out.push_back(d);
     }
+    MarkSpares(out);
     return true;
+}
+
+void LiveGame::MarkSpares(std::vector<GameDevice>& devices)
+{
+    // What speaks for a device being the one in use; of equals the last one is.
+    const auto rank = [](const GameDevice& d) { return d.slot >= 0 ? 3 : d.named ? 2 : PrivateGuid(d.guid) ? 1 : 0; };
+    const auto same = [&](size_t a, size_t b) {
+        return devices[a].hasGuid && devices[b].hasGuid && SamePath(devices[a].path, devices[b].path);
+    };
+    for (GameDevice& d : devices) d.spare = false;
+    for (size_t i = 0; i < devices.size(); i++) {
+        // The first device of a path settles it for all of them.
+        bool first = devices[i].hasGuid && !devices[i].path.empty();
+        for (size_t k = 0; first && k < i; k++) first = !same(k, i);
+        if (!first) continue;
+        size_t use = i;
+        for (size_t k = i + 1; k < devices.size(); k++)
+            if (same(k, i) && rank(devices[k]) >= rank(devices[use])) use = k;
+        for (size_t k = i + 1; k < devices.size(); k++)
+            if (same(k, i) && k != use) devices[k].spare = true;
+        if (use != i) devices[i].spare = true;
+    }
 }
 
 bool LiveGame::FindPadRecord(const std::wstring& path, PadRecord& out) const
@@ -1481,18 +1512,29 @@ bool LiveGame::FindPadRecord(const std::wstring& path, PadRecord& out) const
     uint64_t layer = 0;
     std::vector<MapEntry> map;
     if (path.empty() || !ReadValue(base_ + kRvaPadLayer, layer) || !layer || !ReadDeviceMap(map)) return false;
+    std::vector<PadRecord> found;
     for (const MapEntry& e : map) {
         uint64_t vtable = 0;
         if (!ReadValue(e.record, vtable) || vtable != base_ + kRvaPadRecordVtable) continue;       // the keyboard, the mouse
         if (!SamePath(ReadPathAt(e.record + kRecordGuid + kPadPathAfterGuid), path)) continue;
-        uint64_t device = 0;
-        if (!ReadValue(e.record + kRecordDevice, device) || !device) return false;
-        out.record = e.record;
-        out.device = device;
-        out.layer = layer;
-        return true;
+        PadRecord r;
+        if (!ReadValue(e.record + kRecordDevice, r.device) || !r.device) return false;
+        r.record = e.record;
+        r.layer = layer;
+        found.push_back(r);
     }
-    return false;
+    if (found.empty()) return false;
+    out = found[0];
+    if (found.size() > 1) {
+        // The game holds the pad twice: what a controller reads is the device in use (MarkSpares).
+        std::vector<GameDevice> devices;
+        if (!ReadDeviceTable(devices)) return false;
+        for (const GameDevice& d : devices)
+            if (d.hasGuid && !d.spare && SamePath(d.path, path))
+                for (const PadRecord& r : found)
+                    if (r.record == d.record) out = r;
+    }
+    return true;
 }
 
 bool LiveGame::PadRecordHolds(const PadRecord& r) const

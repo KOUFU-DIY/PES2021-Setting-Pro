@@ -250,9 +250,11 @@ std::wstring DiagGameDevices(LiveGame& live, const std::vector<PadDevice>& attac
         }
         // A GUID that does not end the way DirectInput's do is one this tool gave the pad inside the game.
         const bool renamed = g.hasGuid && memcmp(&g.guid.Data4[2], "DEST\0", 6) != 0;
+        // (A spare: the game holds the pad twice, and this is not the device its controller reads - LiveGame::MarkSpares.)
         out += Fmt(L"  游戏设备[%d] GUID=%s%s 实例=%s 已连接=%d 绑定到控制器=%d | 工具侧: %s | 设置里在控制器=%d%s\r\n", g.index,
             g.hasGuid ? GuidStr(g.guid).substr(0, 8).c_str() : L"(读不到)", renamed ? L"（改过名）" : L"", PathInstance(g.path).c_str(), (int)g.connected,
-            g.slot >= 0 ? g.slot + 1 : 0, tool.c_str(), wanted, (g.slot + 1 != wanted) ? L"  【绑定与设置不一致】" : L"");
+            g.slot >= 0 ? g.slot + 1 : 0, tool.c_str(), wanted,
+            g.spare ? L"  【同一只手柄的第二个设备，没有在用】" : (g.slot + 1 != wanted) ? L"  【绑定与设置不一致】" : L"");
     }
     for (const PadDevice& d : attached) {
         bool seen = false;

@@ -72,9 +72,23 @@ public:
         bool connected = false;
         int slot = -1;          // controller slot (0-based) it is bound to, -1 when none
         std::wstring path;      // HID interface path: identifies the device whatever its GUID is
+        uint64_t record = 0;    // its record in the game's DirectInput layer (see PadRecord), 0 when not read
+        bool named = false;     // a controller's place in the game's table carries its GUID
+        bool spare = false;     // the game holds the pad twice, and this is not the device in use (see MarkSpares)
     };
     // The devices the game currently holds. False when the game is not ready or cannot be read.
     bool ReadDevices(std::vector<GameDevice>& out);
+    // The game can come to hold one pad twice. It opens a pad that Windows announces when the pad's GUID is not
+    // in its books - and the entry of a pad this tool gave a private GUID (RenameDevices) no longer says so.
+    // That happens when Windows takes a pad's device away and sets it up again within a moment, as it does at
+    // times when a pad on Bluetooth is switched on: DirectInput opens a device by its path whenever it is
+    // acquired, so the game's old device goes on working, and the game opens a second one next to it.
+    // Both read the pad. The one in use is the one bound to a controller; while none is, the one whose GUID a
+    // controller's place carries (the game binds that one by itself), then one with a private GUID, then the
+    // last. Every other device of the same path is marked `spare`: it is nobody's pad, takes part in nothing,
+    // and keeps the real GUID it came with - which stops the game from opening the pad yet another time, as long
+    // as Windows gives the pad that GUID.
+    static void MarkSpares(std::vector<GameDevice>& devices);
 
     // What the thread that writes a pad's input into the game needs (forward.h): the pad's record in the game's
     // DirectInput layer, which holds the DirectInput device the game reads the pad through.
@@ -83,8 +97,8 @@ public:
         uint64_t device = 0;    // IDirectInputDevice8W*
         uint64_t layer = 0;     // the layer the record belongs to
     };
-    // The record of the pad with this device path. False when the game holds no such pad, or its list of devices
-    // is being changed right now. Never writes.
+    // The record of the pad with this device path - of several, the one of the device in use (MarkSpares).
+    // False when the game holds no such pad, or its list of devices is being changed right now. Never writes.
     bool FindPadRecord(const std::wstring& path, PadRecord& out) const;
     // Whether a record is still what FindPadRecord found: the game has not let go of the pad. Never writes.
     bool PadRecordHolds(const PadRecord& r) const;
@@ -233,8 +247,15 @@ private:
         uint64_t record = 0;    // the device record
     };
     bool ReadDeviceMap(std::vector<MapEntry>& out) const;
+    bool ReadDeviceTable(std::vector<GameDevice>& out) const;
     std::wstring ReadPathAt(uint64_t address) const;
-    int RenameDevices(const std::vector<std::wstring>& holders, bool& busy, bool& broken);
+    // A device that is to be renamed: its record, and the path of the pad it has to be (as both were read a moment
+    // ago; the game may hold a pad twice, so the path alone does not say which device is meant).
+    struct Holder {
+        std::wstring path;
+        uint64_t record = 0;
+    };
+    int RenameDevices(const std::vector<Holder>& holders, bool& busy, bool& broken);
 
     // What one controller holds inside the game's pad manager.
     struct ControllerState {

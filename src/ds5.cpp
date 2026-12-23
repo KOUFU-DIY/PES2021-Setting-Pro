@@ -150,12 +150,14 @@ bool Pad::Open(const std::wstring& hidPath, bool overBluetoothToo)
     // there it is only done when reports may be sent anyway. (On the plain handle: the overlapped ones below
     // want every request made with an OVERLAPPED.)
     firmware_ = 0;
+    answered_ = false;
     oldFirmware = false;
     left_ = right_ = 0;
     if ((!bluetooth_ || overBluetooth_) && caps.FeatureReportByteLength >= 64) {
         std::vector<uint8_t> f(caps.FeatureReportByteLength, 0);
         f[0] = kFeatureFirmware;
         if (HidD_GetFeature(h, f.data(), (ULONG)f.size())) {
+            answered_ = true;
             firmware_ = (uint16_t)(f[44] | (f[45] << 8));
             oldFirmware = model_ == DualSense && firmware_ < 0x0215;
         }
@@ -235,6 +237,7 @@ void Pad::Close()
     model_ = NotThis;
     bluetooth_ = overBluetooth_ = false;
     firmware_ = 0;
+    answered_ = false;
     inLen_ = outLen_ = 0;
 }
 

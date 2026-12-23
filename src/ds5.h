@@ -74,6 +74,9 @@ public:
     bool Bluetooth() const { return bluetooth_; }
     bool CanSend() const { return IsOpen() && (!bluetooth_ || overBluetooth_); }
     uint16_t Firmware() const { return firmware_; }     // the "update version", 0 when it was not asked
+    // The pad was asked for its firmware when it was opened, and answered. (Over Bluetooth the question is what
+    // makes the pad report the full way: one that did not answer has not changed.)
+    bool Answered() const { return answered_; }
 
     // The two motors as an Xbox pad has them: left the heavy slow one, right the light fast one, 0..255.
     // The pad stops by itself 5 s after the last report it got (tried), so a vibration that is to last longer
@@ -139,6 +142,7 @@ private:
     Model model_ = NotThis;
     bool bluetooth_ = false, overBluetooth_ = false;
     uint16_t firmware_ = 0;
+    bool answered_ = false;
     uint16_t inLen_ = 0, outLen_ = 0;
     uint8_t sequence_ = 0;
     uint8_t left_ = 0, right_ = 0;          // the vibration that is running

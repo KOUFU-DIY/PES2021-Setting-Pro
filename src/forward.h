@@ -11,11 +11,16 @@
 // On unless the user switches it off ("[Pads] Bluetooth=0"; "蓝牙完整功能" in the pads window). Nothing is sent
 // to a pad, nor is it opened, before all of this holds: the game runs and has the pad; DirectInput's objects in
 // the game are found where they are known to be, and laid out the way they are known; the game's memory can be
-// written. Anything else leaves the pad as it is: read by the game itself, silent and dark.
+// written; the pad's link has been up for half a second. Anything else leaves the pad as it is: read by the game
+// itself, silent and dark.
 //
 // Every write is checked first: the game still holds the pad's record, the record the same DirectInput device,
 // that device the same state - or nothing is written and the way is looked for anew. Half a second without a
 // report from the pad, and its controls are written as let go.
+//
+// A pad that is switched off and on again is taken again. Windows sometimes sets its device up anew just then:
+// the handles to the old one are given up, and of the two devices the game may hold for the pad from then on the
+// one its controller reads is written (LiveGame::MarkSpares).
 //
 // When it ends - the switch goes off, the program closes - the controls are written as let go, and the computer
 // is told to drop the Bluetooth link, which switches the pad off: switched on again (the PS key) it reports the

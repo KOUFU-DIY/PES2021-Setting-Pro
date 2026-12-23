@@ -269,15 +269,28 @@ Look LookTwice(const Mem& m)
     }
 }
 
+// The controller that is in charge of the side selection of a paused match, as the game settles it
+// (exe+0xC68130). In an ordinary pause that is who paused. When a pad in use is missing while the match runs, the
+// game pauses by itself - a pause of kind 2, in the name of the controller without its pad - and opens the side
+// selection at once: there it is the controller of the mask's lowest bit, controller 1.
+int InChargeOfPause(const Look& s)
+{
+    if (s.pauseKind != 2) return s.pauser;
+    for (int i = 0; i < 32; i++)
+        if (s.mask >> i & 1) return i;
+    return 0;
+}
+
 // What is to be switched on in the side selection: (controller, action) for every controller with a pad that may
-// not confirm or go back while the one in charge may: in a pause who paused (there is nothing to confirm then),
-// before a match controller 1. What that one may not do is left alone: then the game does not want it.
+// not confirm or go back while the one in charge may: in a pause that is one of the two above (there is nothing
+// to confirm then), before a match controller 1. What that one may not do is left alone: then the game does not
+// want it.
 std::vector<std::pair<int, int>> LockedOut(const Look& s)
 {
     std::vector<std::pair<int, int>> out;
     int who = -1, before = 0;
     if (s.pause) {
-        who = s.pauseKind == 0 ? s.pauser : -1;
+        who = s.pauseKind == 0 || s.pauseKind == 2 ? InChargeOfPause(s) : -1;
     } else if (!s.match) {
         who = 0;
         before = 1;
@@ -755,7 +768,7 @@ void CloseRights(Io& io, const std::vector<Right>& changed)
             if (!locked)
                 for (const Right& r : changed) {
                     const Side& side = s.sides[r.controller];
-                    const int inCharge = s.pause ? s.pauser : 0;
+                    const int inCharge = s.pause ? InChargeOfPause(s) : 0;
                     if (side.there && side.window == r.window && side.context == r.context && side.actions[r.action] == kPressed &&
                         r.controller != inCharge) {
                         m.Put<int32_t>(r.context + kCtxActions + 4 * r.action, kOff);
