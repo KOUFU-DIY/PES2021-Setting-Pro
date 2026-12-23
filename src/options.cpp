@@ -214,6 +214,33 @@ HeldKeys HeldIn(const HidRule rules[24], const PadState& state, const bool hasAx
     return held;
 }
 
+int PadHeld(const HeldKeys& held, int first, int second, const int* buttons, int count, int& which)
+{
+    which = 0;
+    if (first < 0 || first >= 24 || second < 0 || second >= 24) return HeldOther;
+    if (!held.slot[first] || !held.slot[second]) return HeldOther;
+    if (!held.free.empty()) return HeldMore;
+    int pressed = 0;
+    for (int slot = 0; slot < 24; slot++) {
+        if (!held.slot[slot] || slot == first || slot == second) continue;
+        int place = -1;
+        for (int b = 0; b < count; b++)
+            if (buttons[b] == slot) place = b;
+        if (place < 0) return HeldMore;         // any other control
+        pressed++;
+        which = place;
+    }
+    return pressed == 0 ? HeldBase : pressed == 1 ? HeldCombo : HeldMore;
+}
+
+bool PressCounts(PadPress& press, int held)
+{
+    if (held == HeldNothing) press.blocked = false;
+    const bool counts = held == HeldCombo && press.armed && !press.blocked;
+    press.armed = held == HeldBase || held == HeldNothing;
+    return counts;
+}
+
 bool SameHeld(const HeldKeys& a, const HeldKeys& b)
 {
     if (memcmp(a.slot, b.slot, sizeof a.slot) != 0 || a.free.size() != b.free.size()) return false;

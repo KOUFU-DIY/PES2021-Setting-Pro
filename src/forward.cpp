@@ -46,28 +46,62 @@ struct Mem {
     }
 };
 
-bool FindModule(DWORD pid, const wchar_t* name, Range& out)
+// The modules a process has loaded, in the order it loaded them. Empty when they cannot be listed (yet).
+struct Module {
+    std::wstring name, path;
+    Range range;
+};
+std::vector<Module> Modules(DWORD pid)
 {
+    std::vector<Module> out;
     for (int tries = 0; tries < 20; tries++) {
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
         if (snap == INVALID_HANDLE_VALUE) {
-            if (GetLastError() != ERROR_BAD_LENGTH) return false;
+            if (GetLastError() != ERROR_BAD_LENGTH) break;
             Sleep(20);
             continue;
         }
         MODULEENTRY32W me = {};
         me.dwSize = sizeof me;
-        bool found = false;
-        for (BOOL ok = Module32FirstW(snap, &me); ok && !found; ok = Module32NextW(snap, &me))
-            if (!_wcsicmp(me.szModule, name)) {
-                out.base = (uint64_t)(uintptr_t)me.modBaseAddr;
-                out.size = me.modBaseSize;
-                found = true;
-            }
+        for (BOOL ok = Module32FirstW(snap, &me); ok; ok = Module32NextW(snap, &me)) {
+            Module m;
+            m.name = me.szModule;
+            m.path = me.szExePath;
+            m.range.base = (uint64_t)(uintptr_t)me.modBaseAddr;
+            m.range.size = me.modBaseSize;
+            out.push_back(m);
+        }
         CloseHandle(snap);
-        return found;
+        break;
     }
-    return false;
+    return out;
+}
+
+const wchar_t kDirectInput[] = L"dinput8.dll";
+
+// DirectInput in a process: of the modules called dinput8.dll, the one that is Windows' own. A game folder can
+// hold a file of that name, which the game then loads in place of Windows' and which passes everything on to it
+// (a mod loader; the vibration plugin of this program's 1.x versions, which wraps none but its own virtual
+// pads). The process then has two modules of the name, the folder's first, and DirectInput's objects are the
+// other one's. (Found 2026-12-24: with the plugin of 1.x in the game folder the first one was taken, every pad's
+// device object was "not DirectInput's", and no pad on Bluetooth was ever read.) With none in Windows' folder
+// the first of the name is taken, as it was before.
+// own: what was found is Windows' own. several: the process has more than one module of the name.
+bool FindDirectInput(DWORD pid, Range& out, bool& own, bool& several)
+{
+    own = several = false;
+    wchar_t folder[MAX_PATH] = L"";
+    const UINT n = GetSystemDirectoryW(folder, _countof(folder));
+    const std::wstring windows = n && n < _countof(folder) ? std::wstring(folder) + L"\\" + kDirectInput : std::wstring();
+    int count = 0;
+    for (const Module& m : Modules(pid)) {
+        if (_wcsicmp(m.name.c_str(), kDirectInput)) continue;
+        const bool its = !windows.empty() && !_wcsicmp(m.path.c_str(), windows.c_str());
+        if (++count == 1 || (its && !own)) out = m.range;
+        own = own || its;
+    }
+    several = count > 1;
+    return count > 0;
 }
 
 // ---------------------------------------------------------------- what the game gets from DirectInput
@@ -128,7 +162,8 @@ bool SameJoy(const JoyState& a, const JoyState& b)
 // ---------------------------------------------------------------- DirectInput's own state of a pad
 
 // Where things are in dinput8.dll's objects (Windows 10 19045, dinput8.dll 10.0.19041; found read-only and then
-// checked against what the game reads, doc/settings-protocol.md 7.13). The device object begins with the
+// checked against what the game reads, doc/settings-protocol.md 7.13; the same in Windows 11 26300, dinput8.dll
+// 10.0.26100.9949, read 2026-12-24). The device object begins with the
 // interface its owner holds. At +0x60 it has a DIDATAFORMAT - the device's own format: the size of the device's
 // state, how many objects (axes, buttons, hats) it has, and for each of them where it is in that state.
 const uint64_t kDevCallback = 0x10;     // the object that deals with the HID device
@@ -326,6 +361,7 @@ void PutJoy(const Chain& c, const JoyState& j, uint8_t* state)
 struct Target {
     DWORD pid = 0;                  // the game `dinput` was looked up in
     Range dinput;
+    bool own = false, several = false;      // what FindDirectInput said of `dinput`
     Mem mem;
     LiveGame::PadRecord record;
     Chain chain;
@@ -338,8 +374,19 @@ bool Attach(LiveGame& game, const std::wstring& path, Target& t, Info::State& st
 {
     why.clear();
     const LiveGame::State gs = game.Open();
-    if (gs != LiveGame::Ready || !game.Writable()) {
-        state = gs == LiveGame::NoAccess ? Info::NoAccess : Info::NoGame;
+    // A game that runs but cannot be written, or is not the build this program knows, reads its pads itself: that
+    // is not the same as no game (see MayTake, GameRefuses).
+    if (gs == LiveGame::NoAccess || (gs == LiveGame::Ready && !game.Writable())) {
+        state = Info::NoAccess;
+        return false;
+    }
+    if (gs == LiveGame::WrongBuild) {
+        state = Info::Unknown;
+        why = L"不是本工具认得的游戏版本";
+        return false;
+    }
+    if (gs != LiveGame::Ready) {
+        state = Info::NoGame;       // none, or one that is still starting
         return false;
     }
     LiveGame::PadRecord record;
@@ -349,11 +396,12 @@ bool Attach(LiveGame& game, const std::wstring& path, Target& t, Info::State& st
     }
     if (t.pid != game.Pid()) {
         t.pid = 0;
-        if (!FindModule(game.Pid(), L"dinput8.dll", t.dinput)) {
+        if (!FindDirectInput(game.Pid(), t.dinput, t.own, t.several)) {
             state = Info::NotHeld;      // the game is still starting
             return false;
         }
-        t.pid = game.Pid();
+        // (One that is not Windows' own may be all the game has loaded so far: it is looked for again next time.)
+        if (t.own) t.pid = game.Pid();
     }
     Mem mem;
     mem.process = game.Process();
@@ -597,6 +645,16 @@ bool Lookup(const std::wstring& hidPath, Info& out)
     return found;
 }
 
+bool MayTake(bool found, Info::State away, bool alone)
+{
+    return found || (alone && away == Info::NoGame);
+}
+
+bool GameRefuses(Info::State away)
+{
+    return away == Info::Unknown || away == Info::NoAccess;
+}
+
 std::wstring StateText(const Info& info)
 {
     switch (info.state) {
@@ -611,6 +669,29 @@ std::wstring StateText(const Info& info)
     }
 }
 
+// For the diagnostics: the modules called dinput8.dll that the game has loaded when there is more than one of
+// them or the pad's device was not what is expected - and then also the module that device object's functions are
+// in (some other program's, when it wraps the pad). Only reads.
+static std::wstring Libraries(const LiveGame& game, const std::wstring& hidPath, bool unknown)
+{
+    const std::vector<Module> modules = Modules(game.Pid());
+    std::wstring named;
+    int count = 0;
+    for (const Module& m : modules)
+        if (!_wcsicmp(m.name.c_str(), kDirectInput)) named += (count++ ? L"、" : L"") + m.path;
+    if (!unknown && count < 2) return L"";
+    std::wstring out = Fmt(L"；游戏载入了 %d 个 dinput8.dll", count);
+    if (count) out += L"（" + named + L"）";
+    LiveGame::PadRecord record;
+    uint64_t vtable = 0;
+    Mem mem;
+    mem.process = game.Process();
+    if (!unknown || !game.FindPadRecord(hidPath, record) || !mem.Get(record.device, vtable)) return out;
+    for (const Module& m : modules)
+        if (m.range.Has(vtable)) return out + L"，这只手柄的设备对象是 " + m.path + L" 的";
+    return out + L"，这只手柄的设备对象不是哪个模块的";
+}
+
 std::wstring Check(const std::wstring& hidPath)
 {
     std::wstring out;
@@ -623,9 +704,11 @@ std::wstring Check(const std::wstring& hidPath)
     Info info;
     if (Attach(game, hidPath, target, info.state, info.why)) {
         out += Fmt(L"；在游戏里对上了（DirectInput 的状态 0x%X 字节，排法是认得的那一种）：可以转发", target.chain.size);
+        out += Libraries(game, hidPath, false);
     } else {
         out += L"；" + (info.state == Info::NoGame ? std::wstring(L"游戏没有在运行（或者还没启动完）") : StateText(info));
         if (!info.why.empty()) out += L"（" + info.why + L"）";
+        if (info.state == Info::Unknown) out += Libraries(game, hidPath, true);
     }
     return out;
 }
@@ -777,7 +860,12 @@ void Radio::Run()
 
     ds5::Pad pad;
     bool wentDown = false;      // while the pad is not open: its link was seen down ...
-    ULONGLONG upSince = 0;      // ... and up again from then on, half a second of which has to pass
+    ULONGLONG upSince = 0;      // since when its link has been seen up without a break; half a second of that has to pass
+    // The pad may be taken while no game runs (MayTake). Not one that could not be given back by dropping its
+    // link; and no more once it had to be given back to a game that reads its pads itself (GameRefuses): it would
+    // be switched off again every time that game starts.
+    bool alone = address != 0;
+    ULONGLONG refusedSince = 0; // while the pad is open: since when a running game has been one that cannot be written to
     // DirectInput holds what the pad last reported the short way - also when a Radio before this one left the pad
     // in the full format.
     bool stale = Inherit(path_, wentDown);
@@ -836,6 +924,7 @@ void Radio::Run()
     const auto tell = [&](Info::State state, const std::wstring& why) {
         info.state = state;
         info.why = why;
+        info.gameOnly = !alone;
         info.sending = pad.IsOpen() && pad.CanSend();
         InterlockedExchange(&sending_, info.sending ? 1 : 0);
         Publish(path_, info, stale, joy);
@@ -877,35 +966,40 @@ void Radio::Run()
             haveWritten = false;
             if (found) {
                 walks++;
-                Log(L"蓝牙转发: 在游戏里对上了这只手柄（进程 %lu，DirectInput 的状态 0x%X 字节）", game.Pid(), target.chain.size);
+                Log(L"蓝牙转发: 在游戏里对上了这只手柄（进程 %lu，DirectInput 的状态 0x%X 字节）%s", game.Pid(), target.chain.size,
+                    !target.several ? L"" : target.own ? L"；游戏里不止一个 dinput8.dll，认的是 Windows 自己的那个"
+                                                       : L"；游戏里不止一个 dinput8.dll，没有一个在 Windows 的系统目录里，认的是第一个");
             }
         }
 
         // ---- the pad
         if (!pad.IsOpen()) {
-            // It is opened - which makes it report the full way - only once its input can be written into the
-            // game. Until then the game reads it by itself.
+            // It is opened - which makes it report the full way - once its input can be written into the game,
+            // or while there is no game at all (MayTake). A game that is running and cannot be written to reads
+            // the pad by itself.
             const bool up = LinkUp(address, node);
             // Once it has been off and on, DirectInput gets real reports from it again. It is left alone for the
-            // first half second: a pad that is asked too early does not answer, and Windows may be about to take
-            // its device away and set it up anew.
+            // first half second its link is seen up: a pad that is asked too early does not answer, and Windows
+            // may be about to take its device away and set it up anew.
             if (!up) {
                 wentDown = true;
                 upSince = 0;
-            } else if (wentDown) {
-                if (!upSince) upSince = now;
-                else if (now - upSince >= 500) stale = taken = wentDown = false;
+            } else if (!upSince) {
+                upSince = now;
             }
+            const bool settled = up && now - upSince >= 500;
+            if (settled && wentDown) stale = taken = wentDown = false;
+            const bool may = MayTake(found, away, alone);
             // (No game: that is only worth saying of a pad that waits for one in the full format.)
             Info::State state = found ? Info::Idle : away == Info::NoGame && !taken ? Info::Idle : away;
             std::wstring why = found ? L"" : awayWhy;
             if (!up) {
                 state = Info::Asleep;
                 why.clear();
-            } else if (found && now < notBefore) {
+            } else if (may && now < notBefore) {
                 state = Info::Failed;
                 why = L"手柄没有换成完整格式";
-            } else if (found && !wentDown) {
+            } else if (may && settled && !wentDown) {
                 const bool opened = pad.Open(path_, true) && pad.CanSend();
                 // Opening asks the pad for its firmware, which is what makes it report the full way. One that did
                 // not answer but reports the full way has changed all the same.
@@ -923,8 +1017,11 @@ void Radio::Run()
                     haveWritten = false;
                     joy = AtRest();
                     info.firmware = pad.Firmware();
-                    Log(L"蓝牙转发: 接管了手柄（固件 %04X）：它改发完整格式，从现在起由本工具读、写给游戏", pad.Firmware());
-                    tell(Info::Forwarding, L"");
+                    refusedSince = 0;
+                    Log(found ? L"蓝牙转发: 接管了手柄（固件 %04X）：它改发完整格式，从现在起由本工具读、写给游戏"
+                              : L"蓝牙转发: 接管了手柄（固件 %04X）：它改发完整格式，由本工具读；现在没有游戏，等游戏运行了再写给它",
+                        pad.Firmware());
+                    tell(found ? Info::Forwarding : away, found ? L"" : awayWhy);
                     continue;
                 }
                 if (opened) {
@@ -939,6 +1036,37 @@ void Radio::Run()
             }
             tell(state, why);
             if (WaitForSingleObject(stop_, 300) == WAIT_OBJECT_0) break;
+            continue;
+        }
+
+        // ---- a game that reads its pads itself gets this one back
+        // The pad was taken while no game ran, or while another one did; the game that runs now cannot be written
+        // to, and as long as the pad reports the full way that game does not get its input. After five seconds of
+        // that the pad is switched off by dropping its link: switched on again it reports the short way.
+        if (!found && GameRefuses(away)) {
+            if (!refusedSince) refusedSince = now;
+        } else {
+            refusedSince = 0;
+        }
+        if (refusedSince && now - refusedSince >= 5000) {
+            Info shown;
+            shown.state = away;
+            Log(L"蓝牙转发: 运行着的游戏要自己读这只手柄（%s%s%s）：把手柄交还给它", StateText(shown).c_str(), awayWhy.empty() ? L"" : L"：",
+                awayWhy.c_str());
+            refusedSince = 0;
+            alone = false;
+            if (pad.CanSend()) pad.Release();
+            pad.Flush();
+            pad.Close();
+            DWORD error = 0;
+            if (address && DropLink(address, error)) {
+                Log(L"蓝牙转发: 已让电脑断开手柄的蓝牙（手柄关机）；按一下 PS 键重新连上，游戏就能自己读它");
+                wentDown = true;
+                upSince = 0;
+            } else {
+                Log(L"蓝牙转发: 没能断开手柄的蓝牙（错误 %lu）：它还在发完整格式，要按住 PS 键约 10 秒关机，再开机", error);
+            }
+            tell(away, awayWhy);
             continue;
         }
 

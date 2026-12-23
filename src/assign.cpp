@@ -332,7 +332,7 @@ AssignResult BuildAssignment(const SettingsData& cur, const std::vector<PadDevic
         }
         if ((int)list.size() > capacity) list.resize(capacity);
         for (size_t i = 0; i < list.size(); i++) slot[from + (int)i] = list[i];
-    } else if (rq.op == AssignRequest::Add || rq.op == AssignRequest::Settle || rq.op == AssignRequest::Grab || rq.op == AssignRequest::Yield) {
+    } else if (rq.op == AssignRequest::Add || rq.op == AssignRequest::Settle) {
         // Everybody stays, connected or not; only the new pads look for a controller.
         for (int n = 1; n <= 8; n++) slot[n] = cur.hid[n].guid;
         if (rq.op == AssignRequest::Settle) {
@@ -366,73 +366,6 @@ AssignResult BuildAssignment(const SettingsData& cur, const std::vector<PadDevic
                     r.movedPad = slot[1];
                     slot[to] = slot[1];
                     slot[1] = GUID();
-                }
-            }
-        }
-        if (rq.op == AssignRequest::Grab && !rq.order.empty() && FindAttached(attached, rq.order[0]) && !GuidEq(slot[1], rq.order[0])) {
-            // The pad that asked takes controller 1. What was there changes places with it; when the pad came from
-            // nowhere, a pad that sat there looks for a controller like any pad without one (below), and a
-            // controller that was only held for a pad which is not connected goes to a free one or is given up.
-            const GUID asked = rq.order[0], holder = slot[1];
-            int was = 0, spare = 0;
-            for (int n = 8; n >= 2; n--) {
-                if (GuidEq(slot[n], asked)) was = n;
-                if (GuidIsNull(slot[n])) spare = n;
-            }
-            slot[1] = asked;
-            if (was) slot[was] = holder;
-            else if (spare && !GuidIsNull(holder) && !FindAttached(attached, holder)) slot[spare] = holder;
-            if (FindAttached(attached, holder)) r.displaced = holder;
-            r.moved = 1;
-            r.movedPad = asked;
-        }
-        if (rq.op == AssignRequest::Yield && !rq.order.empty() && FindAttached(attached, rq.order[0])) {
-            // The pad that asked leaves controller 1 to the connected pad on the lowest controller behind it and
-            // takes that one's; without such a pad, to a connected pad that has no controller yet. A controller 1
-            // that nobody sits on is filled the same way - what was held there for a pad that is not connected
-            // goes to where its new pad came from.
-            const GUID asked = rq.order[0];
-            auto present = [&](int n) { return !GuidIsNull(slot[n]) && FindAttached(attached, slot[n]); };
-            int heir = 0, spare = 0, was = 0;       // the controller of the pad that takes over; the lowest empty one; where the pad that asked sits
-            for (int n = 8; n >= 2; n--) {
-                if (present(n) && !GuidEq(slot[n], asked)) heir = n;
-                if (GuidIsNull(slot[n])) spare = n;
-                if (GuidEq(slot[n], asked)) was = n;
-            }
-            const PadDevice* loose = nullptr;       // a connected pad without a controller
-            for (const PadDevice* d : ByArrival(attached))
-                if (!loose && !d->ignored && !seated(d->instance) && !GuidEq(d->instance, asked) && !Contains(rq.waiting, d->instance)) loose = d;
-            if (GuidEq(slot[1], asked)) {
-                if (heir) {
-                    r.displaced = slot[heir];
-                    slot[1] = slot[heir];
-                    slot[heir] = asked;
-                    r.moved = heir;
-                    r.movedPad = asked;
-                } else if (loose && spare) {
-                    r.displaced = loose->instance;
-                    slot[1] = loose->instance;
-                    slot[spare] = asked;
-                    r.moved = spare;
-                    r.movedPad = asked;
-                }
-            } else if (!present(1)) {
-                const GUID held = slot[1];
-                if (heir) {
-                    r.displaced = slot[heir];
-                    slot[1] = slot[heir];
-                    slot[heir] = held;
-                } else if (loose) {
-                    r.displaced = loose->instance;
-                    slot[1] = loose->instance;
-                    if (spare) slot[spare] = held;
-                } else {
-                    // Nobody but the pad that asked: it is the one that sits there.
-                    if (was) slot[was] = held;
-                    else if (spare) slot[spare] = held;
-                    slot[1] = asked;
-                    r.moved = 1;
-                    r.movedPad = asked;
                 }
             }
         }
@@ -512,7 +445,7 @@ AssignResult BuildAssignment(const SettingsData& cur, const std::vector<PadDevic
         detail += Fmt(L"控制器%d <- %s %s [%s%s] 映射=%s %s\r\n", n, GuidStr(slot[n]).c_str(), product.c_str(), d ? L"已连接" : L"未连接",
             returned[n] ? L"，同一个端口回来的手柄" : L"", source, RulesToHex(rules).c_str());
     }
-    static const wchar_t* kOpName[] = { L"更新所有手柄", L"新手柄补位", L"按键入座", L"清空", L"原位重置", L"抢占 1 号", L"让出 1 号" };
+    static const wchar_t* kOpName[] = { L"更新所有手柄", L"新手柄补位", L"按键入座", L"清空", L"原位重置" };
     LogText(Fmt(L"分配: 操作=%s 起始位=%d 已连接手柄=%d 个", kOpName[rq.op], from, (int)attached.size()), detail.empty() ? L"(8 个位置全空)" : detail);
 
     r.ok = true;

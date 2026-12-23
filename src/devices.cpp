@@ -309,8 +309,6 @@ void Config::Load()
     theme = _wcsicmp(look.c_str(), L"dark") == 0 ? Dark : _wcsicmp(look.c_str(), L"light") == 0 ? Light : Auto;
     checkRelease = GetPrivateProfileIntW(L"Options", L"CheckUpdate", 1, path.c_str()) != 0;
     holdRefresh = GetPrivateProfileIntW(L"Options", L"HoldRefresh", 1, path.c_str()) != 0;
-    holdSeconds = (int)GetPrivateProfileIntW(L"Options", L"HoldRefreshSeconds", 2, path.c_str());
-    holdSeconds = std::min(std::max(holdSeconds, 1), 30);
     newerSeen = IniGet(path, L"Update", L"Latest");
     // On unless the file says otherwise: on a computer that never had this option it is on. (The file says so
     // from the first time anything is saved.)
@@ -672,6 +670,26 @@ PadState ToState(const DIJOYSTATE2& raw, int povs)
 
 } // namespace
 
+int HeldAxis(bool playStation, const long axis[8], const long base[8], long& delta)
+{
+    // X Y Z Rx Ry Rz: the sticks in the middle, the two triggers at the low end. A PS5 pad has no sliders.
+    static const long kPs5Rest[6] = { 32767, 32767, 32767, 0, 0, 32767 };
+    int count = 8;
+    if (playStation) {
+        count = 6;
+        base = kPs5Rest;
+        bool madeUp = true;
+        for (int a = 0; a < count; a++) madeUp = madeUp && axis[a] == 32767;
+        if (madeUp) return -1;      // no report is in yet (see devices.h)
+    }
+    for (int a = 0; a < count; a++) {
+        delta = axis[a] - base[a];
+        if (delta > kAxisThreshold || delta < -kAxisThreshold) return a;
+    }
+    delta = 0;
+    return -1;
+}
+
 void PadInput::Poll()
 {
     if (!hwnd_) return;
@@ -713,13 +731,15 @@ void PadInput::Poll()
             if (SUCCEEDED(hr)) {
                 static const wchar_t* kAxisName[8] = { L"X", L"Y", L"Z", L"Rx", L"Ry", L"Rz", L"S0", L"S1" };
                 const long axis[8] = { st.lX, st.lY, st.lZ, st.lRx, st.lRy, st.lRz, st.rglSlider[0], st.rglSlider[1] };
-                if (!h.hasBase) {
+                // (A PS5 pad's rest position is known and not sampled: see HeldAxis.)
+                if (!h.hasBase && !d.playStation) {
                     // Until the pad's first report is in, DirectInput hands out a made-up state with every axis
                     // exactly in the middle. Taken for the rest position, that makes an axis which rests at one
-                    // end - the triggers of PlayStation pads - count as pushed from the first real reading on:
-                    // every new list of pads added a press that nobody made, and the pad never looked idle
-                    // again. So the rest position waits for a real reading, 300 ms at most; until then the axes
-                    // do not count.
+                    // end - a trigger - count as pushed from the first real reading on: every new list of pads
+                    // added a press that nobody made, and the pad never looked idle again. So the rest position
+                    // waits for a real reading, 300 ms at most; until then the axes do not count. (For a pad
+                    // that reports nothing while nobody touches it that is not enough: the PS5 pads, for which
+                    // nothing is sampled.)
                     if (!h.firstTick) h.firstTick = now;
                     bool madeUp = true;
                     for (int a = 0; a < 8; a++)
@@ -741,9 +761,10 @@ void PadInput::Poll()
                         if (!d.active) cause = Fmt(L"方向帽 %d = %lu", p, st.rgdwPOV[p]);
                     }
                 }
-                for (int a = 0; a < 8 && !active && h.hasBase; a++) {
-                    long delta = axis[a] - h.base[a];
-                    if (delta > kAxisThreshold || delta < -kAxisThreshold) {
+                if (!active && (h.hasBase || d.playStation)) {
+                    long delta = 0;
+                    const int a = HeldAxis(d.playStation, axis, h.base, delta);
+                    if (a >= 0) {
                         active = true;
                         if (!d.active) cause = Fmt(L"轴 %s %+ld", kAxisName[a], delta);
                     }

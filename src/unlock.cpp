@@ -393,7 +393,13 @@ std::wstring WhyNot(const Look& s)
     if (have.empty() || !s.focus[have[0]] || s.windows[have[0]].empty()) return kNoMenu;
     if (!s.users[have[0]] || !s.pads[have[0]]) return NamesOf(have) + L" 现在没有输入";
     if (!s.match && have[0] != 0) return Fmt(L"这是控制器 %d 自己的菜单", have[0] + 1);     // e.g. it is that player's turn to choose a team
-    if (s.match && s.pauseKind != 0) return Fmt(L"不是普通的暂停（方式 %d）", s.pauseKind);
+    // A pause with its menu in front: an ordinary one (kind 0), or one whose side selection has been left (kind
+    // 2). The game pauses that way by itself when a pad in use is missing - which is also what it makes of all
+    // pads being taken in anew during a match - and the record keeps the kind while the pause menu is up behind
+    // the side selection. With "kind 0 only" every other pad was locked out of that menu (seen in the running
+    // game, 2026-12-24). The game plan (1) and the kinds nobody has looked at are left alone.
+    if (s.match && s.pauseKind != 0 && s.pauseKind != 2) return Fmt(L"不是普通的暂停（方式 %d）", s.pauseKind);
+    if (s.match && s.sides[have[0]].there) return L"选边界面开着";
     if (s.match && s.pauser != have[0]) return Fmt(L"暂停的是控制器 %d，菜单却在%s", s.pauser + 1, NamesOf(have).c_str());
     return L"";
 }

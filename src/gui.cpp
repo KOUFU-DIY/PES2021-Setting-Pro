@@ -84,16 +84,14 @@ enum {
 enum { DotOff, DotOk, DotWarn };
 // The colours a team can have on the game's radar, by the number the game keeps.
 const wchar_t* const kRadarColours[sysdata::kRadarColours] = { L"预设", L"白", L"黑", L"黄", L"橙", L"红", L"粉", L"紫", L"蓝", L"绿" };
-// What a player asks for on a pad: LT and "back" held, and with them the right stick pushed one way - exactly
-// that and nothing else (see PadTick). Which way it is, in the order of the button slots of settings.dat:
-enum { WayUp, WayDown, WayLeft, WayRight };
-// ... and what comes of it:
+// What a player asks for on a pad: LT and "back" held, and then one of the four face buttons pressed - exactly
+// that and nothing else (see PadTick).
 enum {
-    AskGrab,            // up, the stick let go: this pad takes controller 1, and the game takes all pads in again
-    AskYield,           // down, the stick let go: this pad leaves controller 1 to another pad, and the game takes all pads in again
-    AskEmptyFirst,      // up or down, held for some seconds: controller 1 is left to the keyboard this time, the game takes all pads in again
-    AskHomeColour,      // left, let go: the next colour for the home team on the radar
-    AskAwayColour,      // right, let go: the same for the away team
+    AskReset,           // Y: the game takes all pads in again, everybody keeps the seat
+    AskEmptyFirst,      // A: controller 1 is left to the keyboard this time, and the game takes all pads in again
+    AskHomeColour,      // X: the next colour for the home team on the radar
+    AskAwayColour,      // B: the same for the away team
+    AskCount,
 };
 
 struct App {
@@ -173,13 +171,9 @@ struct App {
                                         // for another one than the option says (2 = "controller 1 stays empty"); else 0
     struct Press {
         std::wstring path;          // which pad
-        int way = 0;                // the way the right stick is held with LT and "back", and nothing else (WayUp...)
-        ULONGLONG since = 0;        // since when it is exactly that
-        bool done = false;          // nothing comes of it any more: it had its way by being held long enough, or
-                                    // another pad's wish came first; it has to be let go first
+        PadPress state;             // what was held on it at the last look (options.h)
     };
-    std::vector<Press> presses;         // what is held on the pads right now
-    bool holdShown = false;             // the window shows how far a press is that can become a long one
+    std::vector<Press> presses;         // the pads on which LT and "back" are held right now, alone or with one button
     // A pad that is being shaken as a sign to its player while the vibration thread does not hold it (no game
     // is read): an Xbox-type pad through its driver interface, a PS5 pad on a cable through reports of its own.
     struct Buzz {
@@ -590,11 +584,28 @@ bool SameCaps(const std::vector<KeyCap>& a, const std::vector<KeyCap>& b)
     return true;
 }
 
+// Tells the vibration thread which pads are connected and where each sits in this program's own table: what it
+// goes by while no game is read (RumbleBridge::SetPads).
+void TellRumble()
+{
+    std::vector<RumbleBridge::Pad> pads;
+    for (const PadDevice& d : g->input.Devices()) {
+        if (d.ignored || d.path.empty()) continue;
+        RumbleBridge::Pad p;
+        p.path = d.path;
+        for (int n = 1; n <= 8; n++)
+            if (GuidEq(g->cur.hid[n].guid, d.instance)) p.seat = n;
+        pads.push_back(p);
+    }
+    g->rumble.SetPads(pads);
+}
+
 // full: recompute who sits where. Otherwise only the input lights and what is held are updated.
 void RefreshList(bool full)
 {
     const std::vector<PadDevice>& attached = g->input.Devices();
     bool changed = full;
+    if (full) TellRumble();
     for (int n = 1; n <= 8; n++) {
         const GUID& guid = g->cur.hid[n].guid;
         PadLabel& label = g->slotLabel[n - 1];
@@ -850,6 +861,7 @@ void ApplyVibration()
     g->rumble.SetLook(RumbleBridge::LookOf(g->cfg));
     g->rumble.SetQuiet(g->cfg.quietPads);
     g->rumble.SetShare(g->cfg.shareMates, g->cfg.shareRivals);
+    TellRumble();
     g->rumble.Start(g->cfg.vibration == Config::VibrationOff ? RumbleBridge::Off :
         g->cfg.vibration == Config::VibrationStrong ? RumbleBridge::Strong : RumbleBridge::Game, g->cfg.triggerPercent);
 }
@@ -1002,8 +1014,11 @@ std::vector<PadRow> PadRows()
         forward::Info radio;
         if (d.playStation && d.link == PadLink::Bluetooth && forward::Lookup(d.path, radio)) {
             r.forwarded = radio.sending;
-            // While it works there is nothing to say.
-            r.radioNote = radio.state == forward::Info::Forwarding ? L"" : forward::StateText(radio);
+            // While it works there is nothing to say: its input goes into the game, or no game runs. Nor in the
+            // moment before it is taken - unless it is one that is only taken in a game.
+            const bool fine = radio.state == forward::Info::Forwarding || (radio.state == forward::Info::NoGame && radio.sending);
+            r.radioNote = fine ? L"" : radio.state != forward::Info::Idle ? forward::StateText(radio) :
+                          radio.gameOnly ? L"在游戏里入座后可用" : L"";
             r.radioTrouble = radio.state == forward::Info::Unknown || radio.state == forward::Info::NoAccess || radio.state == forward::Info::Failed;
         }
         for (int n = 1; n <= 8; n++)
@@ -1122,34 +1137,6 @@ void DrawEntry(Canvas& c, const Rc& r, const wchar_t* title, const wchar_t* insi
 
 const PadDevice* PadAt(const std::wstring& path);
 std::wstring PadName(const PadDevice& d);
-
-// The press (see PadTick) that the window shows: up or down, which do one thing when let go and another when
-// held on. path: only on this pad. Null when there is none.
-const App::Press* HoldShown(const std::wstring* path = nullptr)
-{
-    for (const App::Press& p : g->presses)
-        if (!p.done && p.way <= WayDown && (!path || SamePadPath(p.path, *path))) return &p;
-    return nullptr;
-}
-
-// How far it is: 0 when it began, 1 when it has become a long press.
-float HoldProgress(const App::Press& p)
-{
-    return std::min(1.0f, (float)(GetTickCount64() - p.since) / (g->cfg.holdSeconds * 1000.0f));
-}
-
-// "控制器 5 按着 LT + 选择 + 右摇杆 ↑：松开右摇杆抢占 1 号，再按 1 秒 1 号留空并重置。"
-std::wstring HoldText(const App::Press& p)
-{
-    const PadDevice* d = PadAt(p.path);
-    int seat = 0;
-    for (int n = 1; d && n <= 8; n++)
-        if (GuidEq(g->cur.hid[n].guid, d->instance)) seat = n;
-    const std::wstring who = seat ? Fmt(L"控制器 %d", seat) : d ? L"「" + PadName(*d) + L"」" : std::wstring(L"手柄");
-    const ULONGLONG total = (ULONGLONG)g->cfg.holdSeconds * 1000, done = std::min(total, GetTickCount64() - p.since);
-    return Fmt(L"%s 按着 LT + 选择 + 右摇杆 %s：松开右摇杆%s，再按 %d 秒 1 号留空并重置。", who.c_str(), p.way == WayUp ? L"↑" : L"↓",
-        p.way == WayUp ? L"抢占 1 号" : L"让出 1 号", (int)((total - done + 999) / 1000));
-}
 
 // The player a controller has chosen in the game, in the row r of the list: the name of the personal data, and
 // after it the side - the team's short name with the colour of its kit. onColour: the row has a background.
@@ -1320,8 +1307,6 @@ void PaintMain(HDC dc)
             mark(3.6f, t.mute, true);
             c.Text(paused ? L"暂停中 · 已断开" : L"已断开，位置保留", stateX, r.y, stateEnd - stateX, r.h, paused ? t.warn : t.mute);
         }
-        // A long press that is under way on this pad: a line along the bottom of its row fills up until it takes effect.
-        if (const App::Press* hold = pad ? HoldShown(&pad->path) : nullptr) c.Fill(r.x + 8, r.y + 25, (r.w - 16) * HoldProgress(*hold), 2, 1, t.live);
     }
 
     // what is done about the seats
@@ -1348,9 +1333,8 @@ void PaintMain(HDC dc)
         DrawEntry(c, EntryRect(i), kEntryText[i].title, kEntryText[i].inside, Enabled(id), g->hover == id, g->pressed == id);
     }
 
-    // What happened last - or, while a player holds up or down with LT and "back", what comes of letting go and of holding on.
-    const App::Press* hold = HoldShown();
-    c.Text(hold ? HoldText(*hold) : g->status, kStatus.x, kStatus.y, kStatus.w, kStatus.h, t.sub, Canvas::Left, false, 9, true);
+    // What happened last.
+    c.Text(g->status, kStatus.x, kStatus.y, kStatus.w, kStatus.h, t.sub, Canvas::Left, false, 9, true);
 
     // The program's version in the corner. A click looks for a newer release; when one is out, the text says so
     // and the click opens its page.
@@ -1596,7 +1580,11 @@ void ShowReleasePage()
 // For a running game, emptying the controllers is the full re-apply: side selections are reset, a match is
 // interrupted. The pads that come back afterwards take free controllers, which disturbs nobody.
 
-const int kSlotLT = 4, kSlotBack = 9, kSlotStick = 20;  // button slots of settings.dat: LT, "back", the right stick up (then down, left, right)
+const int kSlotLT = 4, kSlotBack = 9;       // button slots of settings.dat: LT, "back"
+// The face button of each thing that can be asked for on a pad (AskReset...): Y, A, X, B - as slots of settings.dat,
+// and as they are called.
+const int kAskSlot[AskCount] = { 3, 1, 0, 2 };
+const wchar_t* const kAskKey[AskCount] = { L"Y", L"A", L"X", L"B" };
 
 const PadDevice* PadAt(const std::wstring& path)
 {
@@ -1666,9 +1654,10 @@ void BuzzTick()
     if (g->buzzing.empty()) KillTimer(g->hwnd, T_BUZZ);
 }
 
-// Short pulses on one pad: an Xbox-type pad, or a PS5 pad on a cable. While the vibration thread holds the pad
-// (it sits on a controller of the running game) the thread does it: a pad takes its reports from one sender.
-// Otherwise it is done from here.
+// Short pulses on one pad. While the vibration thread holds the pad - it sits on a controller of the running
+// game; or it is a PS5 pad that sits on a controller of this program's table, or one on Bluetooth that was taken
+// on (RumbleBridge::Pulse) - the thread does it: a pad takes its reports from one sender. Otherwise it is done
+// from here, for an Xbox-type pad and for a PS5 pad on a cable.
 void ShakePad(const std::wstring& path, int pulses)
 {
     if (path.empty() || pulses < 1) return;
@@ -1751,7 +1740,7 @@ void StartSeatRound(const PadDevice* first, int from, const wchar_t* keys)
     }
     std::wstring what;
     if (first)
-        what = Fmt(L"「%s」按住了 %s：座位已清空，%s它坐控制器 %d。其他手柄按任意键入座，先按的坐前面。", PadName(*first).c_str(), keys,
+        what = Fmt(L"「%s」按了 %s：座位已清空，%s它坐控制器 %d。其他手柄按任意键入座，先按的坐前面。", PadName(*first).c_str(), keys,
             from > 1 ? L"1 号留给键盘，" : L"", from);
     else what = Fmt(L"连着 %d 个手柄，位置只有 %d 个：座位已清空，按任意键入座，先按的坐前面。", connected, 8 - from + 1);
     Log(L"按键入座: 开始一轮（%s），从控制器 %d 排起，%d 只手柄等着按键", first ? L"手柄上要求" : L"没有带头的手柄", from, (int)bench.size());
@@ -1788,8 +1777,8 @@ void BenchTick()
         if (!SeatFree()) {
             const std::wstring full = Fmt(L"位置已满，「%s」按了键也没有入座。%s", name.c_str(),
                 !g->cfg.holdRefresh ? L"点「更新所有手柄」，大家重新入座。" :
-                RoundFrom() > 1 ? Fmt(L"按住 LT + 选择 + 右摇杆 ↑ %d 秒，大家重新入座。", g->cfg.holdSeconds).c_str() :
-                                  L"按住 LT + 选择，右摇杆往下推一下再松开，大家重新入座。");
+                RoundFrom() > 1 ? L"按住 LT + 选择再按一下 A，大家重新入座。" :
+                                  L"按住 LT + 选择再按一下 Y，大家重新入座。");
             if (g->status != full) SetStatus(full);
             continue;
         }
@@ -1825,20 +1814,25 @@ void BenchTick()
 
 // ---------------------------------------------------------------- asked for on a pad
 //
-// With LT and "back" held ("select" in the game's settings, and in what this program shows), the right stick of
-// any connected pad - also of one without a controller - tells this program something without anybody looking at
-// its window:
-//   up, let go             nobody plays with the keyboard; this pad takes controller 1
-//   down, let go           nobody plays with the keyboard; this pad leaves controller 1 to another pad
-//   up or down, held on    somebody plays with the keyboard: controller 1 is left empty
-//   left / right, let go   the next radar colour for the home / the away team
-// It has to be exactly that: LT, "back" and the one direction, and nothing else on the pad. "Let go" is the stick
-// alone going back while LT and "back" are still held. Letting go of LT or "back" first, or pressing anything
-// else, makes nothing come of it.
-// The first three end with the game taking all its pads in again - which is also what frees a side that somebody
-// chose and then left. None of them touches the option "controller 1 is left to the keyboard" of the window.
-// Which controls LT, "back" and the stick are is told by the buttons each pad is set to.
+// With LT and "back" held ("select" in the game's settings, and in what this program shows), a face button of any
+// connected pad - also of one without a controller - tells this program something without anybody looking at its
+// window:
+//   Y    the game takes all its pads in again; everybody keeps the seat
+//   A    somebody plays with the keyboard: controller 1 is left empty, and the game takes all its pads in again
+//   X    the next radar colour for the home team
+//   B    the next radar colour for the away team
+// The button counts the moment it goes down - when LT and "back" were down before it with nothing else on the
+// pad, or when all three go down at once on a pad that was at rest - and it has to be one of the four alone. For
+// the next one the button is let go; LT and "back" can stay down (the radar colours are stepped through that
+// way). Something else held before - LT and A, and then "back" - is somebody playing, not a shortcut.
+// The first two end with the game taking all its pads in again - which is also what frees a side that somebody
+// chose and then left. Neither touches the option "controller 1 is left to the keyboard" of the window.
+// Which controls LT, "back" and the four buttons are is told by the buttons each pad is set to.
 // No pad shakes in answer to any of this: what came of it is in the status line and in the log.
+//
+// Until 2026-12-24 the right stick did this: pushed one way with LT and "back" and let go, or held on for some
+// seconds. Two of the things it did - a pad taking controller 1, a pad leaving it to another pad - went when every
+// pad could work the menus that had been controller 1's alone (unlock.h), and the user wanted buttons instead.
 
 int ConnectedPads()
 {
@@ -1869,21 +1863,23 @@ void CommitAsked(const SettingsData& next, const std::wstring& what)
     Commit(next, what, true, false, true);
 }
 
-// LT, "back" and the stick up or down were held on this pad for some seconds: somebody plays with the keyboard.
-// Controller 1 is left empty this time, whatever the option says - a pad that sits there moves to a free
-// controller - and everybody else keeps the seat; a pad without one is given a free one. With more pads than
-// controllers it takes a round of "press to take a seat".
-void EmptyFirstAsked(const PadDevice& asked, const wchar_t* keys)
+// The pad that asked wants the first controller put right and the game to take all its pads in again, with
+// `from` the first controller that pads sit on: 1, or 2 when controller 1 is the keyboard's. Everybody keeps the
+// seat, and a pad without one is given a free one. With 1, somebody has to sit on controller 1: when no connected
+// pad does, the pad that asked moves onto it. With 2, a pad that sits there moves to a free controller. With more
+// pads than controllers it takes a round of "press to take a seat", which the pad that asked opens.
+// does: what this is called in the message.
+void SettleAsked(const PadDevice& asked, int from, const wchar_t* keys, const wchar_t* does)
 {
     const std::vector<PadDevice>& pads = g->input.Devices();
     const int connected = ConnectedPads();
-    if (connected > 7) {
-        StartSeatRound(&asked, 2, keys);
+    if (connected > 8 - from + 1) {
+        StartSeatRound(&asked, from, keys);
         return;
     }
     AssignRequest rq;
     rq.op = AssignRequest::Settle;
-    rq.from = 2;
+    rq.from = from;
     rq.seats = &g->seats;
     rq.order.push_back(asked.instance);
     CarryBench(rq);
@@ -1893,119 +1889,38 @@ void EmptyFirstAsked(const PadDevice& asked, const wchar_t* keys)
         SetStatus(r.message);
         return;
     }
-    std::wstring what = Fmt(L"「%s」按住了 %s：1 号留给键盘，", PadName(asked).c_str(), keys);
+    std::wstring what = Fmt(L"「%s」按了 %s：%s，", PadName(asked).c_str(), keys, does);
     if (!r.moved) {
-        what += L"它本来就空着，座位不变。";
+        what += from > 1 ? L"1 号本来就空着，座位不变。" : L"座位不变。";
+    } else if (r.moved == 1) {
+        what += L"1 号空着，它坐到控制器 1，其他座位不变。";
     } else if (GuidEq(r.movedPad, asked.instance)) {
         what += Fmt(L"它自己从 1 号换到控制器 %d，其他座位不变。", r.moved);
     } else {
         const PadDevice* other = g->input.Find(r.movedPad);
         what += Fmt(L"原来在 1 号的「%s」换到控制器 %d，其他座位不变。", other ? PadName(*other).c_str() : L"手柄", r.moved);
     }
-    Log(L"手柄快捷键: 连着 %d 只手柄，1 号留空：%s，让游戏重新接入所有手柄", connected, r.moved ? L"把 1 号位腾出来" : L"座位不变");
+    Log(L"手柄快捷键: 连着 %d 只手柄，%s：%s，让游戏重新接入所有手柄", connected, does,
+        !r.moved ? L"座位不变" : r.moved == 1 ? L"1 号位由这只手柄补上" : L"把 1 号位腾出来");
     CommitAsked(next, what);
 }
 
-// LT, "back" and the stick up on this pad: nobody plays with the keyboard, and this pad takes controller 1,
-// whoever sits there and whatever the option says. The pad that sat there gets the controller this one came
-// from, or a free one; when there is none, it waits like the pads of a round of "press to take a seat".
-void GrabAsked(const PadDevice& asked, const wchar_t* keys)
+// LT, "back" and Y on this pad: the game takes all its pads in again. Controller 1 is whose the option of the
+// window says it is.
+void ResetAsked(const PadDevice& asked, const wchar_t* keys)
 {
-    const std::vector<PadDevice>& pads = g->input.Devices();
-    const int connected = ConnectedPads();
-    AssignRequest rq;
-    rq.op = AssignRequest::Grab;
-    rq.from = RoundFrom();
-    rq.seats = &g->seats;
-    rq.order.push_back(asked.instance);
-    // With a controller for everybody (all eight count, this pad sits on the first) nobody goes on waiting.
-    const bool fits = connected <= 8;
-    for (const App::Waiting& w : g->bench) {
-        const PadDevice* d = PadAt(w.path);
-        if (!fits && d && !GuidEq(d->instance, asked.instance)) rq.waiting.push_back(d->instance);
-    }
-    CarryBench(rq);
-    SettingsData next;
-    const AssignResult r = BuildAssignment(g->cur, pads, g->roster, g->cfg, rq, next);
-    if (!r.ok) {
-        SetStatus(r.message);
-        return;
-    }
-    auto seatIn = [&](const GUID& guid) {
-        for (int n = 1; n <= 8; n++)
-            if (GuidEq(next.hid[n].guid, guid)) return n;
-        return 0;
-    };
-    std::wstring what = Fmt(L"「%s」按了 %s：", PadName(asked).c_str(), keys);
-    const PadDevice* other = GuidIsNull(r.displaced) ? nullptr : g->input.Find(r.displaced);
-    if (!r.moved) {
-        what += L"它本来就在控制器 1，座位不变。";
-    } else if (!other) {
-        what += L"它坐到控制器 1。";
-    } else if (const int to = seatIn(r.displaced)) {
-        what += Fmt(L"它坐到控制器 1，原来在 1 号的「%s」换到控制器 %d。", PadName(*other).c_str(), to);
-    } else {
-        what += Fmt(L"它坐到控制器 1，原来在 1 号的「%s」没有位置了，有空位时按任意键入座。", PadName(*other).c_str());
-    }
-    // Who waits from now on: with room for everybody nobody; otherwise who waited (without this pad), and the pad
-    // that lost controller 1 when it found no other.
-    std::vector<App::Waiting> bench;
-    for (const App::Waiting& w : g->bench) {
-        const PadDevice* d = PadAt(w.path);
-        if (!fits && !(d && seatIn(d->instance))) bench.push_back(w);
-    }
-    if (other && !seatIn(r.displaced) && !other->path.empty()) {
-        App::Waiting w;
-        w.path = other->path;
-        w.presses = other->presses;
-        RulesFor(*other, g->cur, g->roster, &g->seats, w.rules);
-        bench.push_back(w);
-    }
-    Log(L"手柄快捷键: %s 抢占控制器 1（连着 %d 只手柄，%d 只等着按键）", PadName(asked).c_str(), connected, (int)bench.size());
-    g->bench.swap(bench);
-    BenchChanged();
-    Commit(next, what, true, false, true);
+    SettleAsked(asked, From(), keys, From() > 1 ? L"重置所有手柄（1 号留给键盘）" : L"重置所有手柄");
 }
 
-// LT, "back" and the stick down on this pad: nobody plays with the keyboard, and this pad does not want
-// controller 1. When it sits there it changes places with the pad on the next controller. Controller 1 is not
-// left empty either way, whatever the option says: when nobody sits there, the pad on the lowest controller moves
-// up. With more pads than controllers everybody takes a seat anew by pressing something.
-void YieldAsked(const PadDevice& asked, const wchar_t* keys)
+// LT, "back" and A on this pad: somebody plays with the keyboard. Controller 1 is left empty this time, whatever
+// the option says, and the game takes all its pads in again.
+void EmptyFirstAsked(const PadDevice& asked, const wchar_t* keys)
 {
-    const std::vector<PadDevice>& pads = g->input.Devices();
-    const int connected = ConnectedPads();
-    if (connected > 8) {
-        StartSeatRound(nullptr, 1, keys);
-        return;
-    }
-    const bool wasFirst = GuidEq(g->cur.hid[1].guid, asked.instance);
-    AssignRequest rq;
-    rq.op = AssignRequest::Yield;
-    rq.from = 1;
-    rq.seats = &g->seats;
-    rq.order.push_back(asked.instance);
-    CarryBench(rq);
-    SettingsData next;
-    const AssignResult r = BuildAssignment(g->cur, pads, g->roster, g->cfg, rq, next);
-    if (!r.ok) {
-        SetStatus(r.message);
-        return;
-    }
-    const PadDevice* heir = GuidIsNull(r.displaced) ? nullptr : g->input.Find(r.displaced);
-    const std::wstring heirName = heir ? PadName(*heir) : L"手柄";
-    std::wstring what = Fmt(L"「%s」按了 %s：", PadName(asked).c_str(), keys);
-    if (wasFirst && r.moved > 1) what += Fmt(L"它让出 1 号，换到控制器 %d；「%s」坐到控制器 1。", r.moved, heirName.c_str());
-    else if (wasFirst) what += L"没有别的手柄来接 1 号，座位不变。";
-    else if (r.moved == 1) what += L"1 号空着，又没有别的手柄，它坐到控制器 1。";
-    else if (heir) what += Fmt(L"1 号空着，「%s」坐到控制器 1，其他座位不变。", heirName.c_str());
-    else what += L"它不在 1 号，座位不变。";
-    Log(L"手柄快捷键: %s 让出控制器 1（连着 %d 只手柄）", PadName(asked).c_str(), connected);
-    CommitAsked(next, what);
+    SettleAsked(asked, 2, keys, L"让出控制器 1 并重置所有手柄");
 }
 
-// LT, "back" and the stick left or right on this pad: the next radar colour for the home or the away team, in
-// the running game. The game draws the radar from these values in every frame, so it shows at once.
+// LT, "back" and X or B on this pad: the next radar colour for the home or the away team, in the running game.
+// The game draws the radar from these values in every frame, so it shows at once.
 void ColourAsked(const PadDevice& asked, int team, const wchar_t* keys)
 {
     const std::wstring who = Fmt(L"「%s」按了 %s：", PadName(asked).c_str(), keys);
@@ -2024,94 +1939,60 @@ void ColourAsked(const PadDevice& asked, int team, const wchar_t* keys)
     SetStatus(who + Fmt(L"%s的雷达颜色 = %s。", team ? L"客队" : L"主队", kRadarColours[colour]));
 }
 
-// What is held on a pad, as far as it matters here.
-enum {
-    HeldOther,      // something else: nothing can come of it
-    HeldBase,       // LT and "back", and nothing else
-    HeldCombo,      // LT, "back" and one direction of the right stick, and nothing else
-};
-
-// Tells which of these it is, by the buttons the pad is set to. way: the direction, when it is HeldCombo.
-int HeldOnPad(const PadDevice& d, int& way)
+// Tells what is held on a pad, as far as it matters here (PadHeld in options.h), by the buttons the pad is set to.
+int HeldOnPad(const PadDevice& d, int& ask)
 {
     PadState state;
-    way = WayUp;
-    if (!d.active || !g->input.Last(d.instance, state)) return HeldOther;
+    ask = AskReset;
+    if (!d.active) return HeldNothing;
+    if (!g->input.Last(d.instance, state)) return HeldOther;
     HidRule rules[24];
     if (const App::Waiting* w = Benched(d)) memcpy(rules, w->rules, sizeof rules);
     else RulesFor(d, g->cur, g->roster, &g->seats, rules);
-    const HeldKeys held = HeldIn(rules, state, d.hasAxis);
-    if (!held.slot[kSlotLT] || !held.slot[kSlotBack] || !held.free.empty()) return HeldOther;
-    int ways = 0;
-    for (int slot = 0; slot < 24; slot++) {
-        if (!held.slot[slot] || slot == kSlotLT || slot == kSlotBack) continue;
-        if (slot < kSlotStick || slot >= kSlotStick + 4) return HeldOther;     // any other control
-        ways++;
-        way = slot - kSlotStick;
-    }
-    return ways == 0 ? HeldBase : ways == 1 ? HeldCombo : HeldOther;
+    return PadHeld(HeldIn(rules, state, d.hasAxis), kSlotLT, kSlotBack, kAskSlot, AskCount, ask);
 }
 
-// Looks what is held on the pads, and acts on a press that was let go the right way or held long enough.
+// Looks what is held on the pads, and acts on a button that was pressed with LT and "back" already down - or
+// together with them, on a pad that was at rest (PressCounts).
 void PadTick()
 {
     if (!g->cfg.holdRefresh || g->optionsOpen) {
         g->presses.clear();
-        if (g->holdShown) Repaint();
-        g->holdShown = false;
         return;
     }
-    const ULONGLONG now = GetTickCount64();
     std::vector<App::Press> presses;        // made anew every time: a pad that left drops out
     const PadDevice* asked = nullptr;
-    int ask = AskGrab, askedWay = WayUp;
+    int ask = AskReset;
     for (const PadDevice& d : g->input.Devices()) {
         if (d.ignored || d.path.empty()) continue;
         const App::Press* was = nullptr;
         for (const App::Press& p : g->presses)
             if (SamePadPath(p.path, d.path)) was = &p;
-        int way = WayUp;
-        const int held = HeldOnPad(d, way);
-        if (held == HeldCombo) {
-            App::Press p;
-            p.path = d.path;
-            p.way = way;
-            p.since = now;      // from whatever was held before: the press begins when it is exactly this
-            if (was && was->way == way) p = *was;       // ... and this is the same press going on
-            // Up or down, held long enough: that is the long press, and it has its way while still held.
-            if (!asked && !p.done && p.way <= WayDown && now - p.since >= (ULONGLONG)g->cfg.holdSeconds * 1000) {
-                asked = &d;
-                ask = AskEmptyFirst;
-                askedWay = p.way;
-                p.done = true;
-            }
-            presses.push_back(p);
-        } else if (held == HeldBase && was && !was->done && !asked) {
-            // The stick alone was let go: the short press.
+        int key = AskReset;
+        const int held = HeldOnPad(d, key);
+        // LT or "back" let go ends it: nothing is kept of the pad. (With both down and something else as well
+        // nothing counts either, but what is known of the pad stays.)
+        if (held == HeldOther) continue;
+        App::Press p;
+        p.path = d.path;
+        if (was) p.state = was->state;
+        // The button counts when LT and "back" were down by themselves a moment ago, or nothing was.
+        if (PressCounts(p.state, held) && !asked) {
             asked = &d;
-            askedWay = was->way;
-            ask = was->way == WayUp ? AskGrab : was->way == WayDown ? AskYield : was->way == WayLeft ? AskHomeColour : AskAwayColour;
+            ask = key;
         }
-        // Anything else - LT or "back" let go first, another control pressed - ends the press with nothing.
+        presses.push_back(p);
     }
-    // One change of seats at a time, however many pads asked at the same moment: what is held on the others has to
-    // be let go before it counts again.
+    // One change of seats at a time, however many pads ask at the same moment: on every pad LT or "back" has to
+    // be let go before a button counts again. (Not for the radar colours: they are stepped through.)
     if (asked && ask != AskHomeColour && ask != AskAwayColour)
-        for (App::Press& p : presses) p.done = true;
+        for (App::Press& p : presses) p.state.blocked = true;
     g->presses.swap(presses);
-    // The window shows how far a press is that can become a long one: it is drawn anew while there is one, and
-    // once more when it is over.
-    const bool shown = HoldShown() != nullptr;
-    if (shown || g->holdShown) Repaint();
-    g->holdShown = shown;
     if (!asked) return;
-    static const wchar_t* const kWays[4] = { L"↑", L"↓", L"←", L"→" };
-    const std::wstring keys = std::wstring(L"LT + 选择 + 右摇杆 ") + kWays[askedWay];
-    Log(L"手柄快捷键: %s 上 %s %s", PadName(*asked).c_str(), keys.c_str(),
-        ask == AskEmptyFirst ? Fmt(L"按住了 %d 秒", g->cfg.holdSeconds).c_str() : L"按了一下");
+    const std::wstring keys = std::wstring(L"LT + 选择 + ") + kAskKey[ask];
+    Log(L"手柄快捷键: %s 上按了 %s", PadName(*asked).c_str(), keys.c_str());
     switch (ask) {
-    case AskGrab: GrabAsked(*asked, keys.c_str()); break;
-    case AskYield: YieldAsked(*asked, keys.c_str()); break;
+    case AskReset: ResetAsked(*asked, keys.c_str()); break;
     case AskEmptyFirst: EmptyFirstAsked(*asked, keys.c_str()); break;
     case AskHomeColour: ColourAsked(*asked, 0, keys.c_str()); break;
     case AskAwayColour: ColourAsked(*asked, 1, keys.c_str()); break;

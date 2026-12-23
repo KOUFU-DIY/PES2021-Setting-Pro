@@ -1801,6 +1801,19 @@ LiveGame::PauseFound LiveGame::LookAtPause(PauseLook& look, std::wstring& why) c
     return PauseMenu;
 }
 
+namespace {
+
+// The kinds of pause whose menu can be told and handed on: the ordinary one (0), and the one in which the side
+// selection was open (2 - the game's own pause when a pad in use is missing) once that has been left and the
+// pause menu is in front. LookAtPause finds the menu by what it is, whatever the kind; the game plan (1) and
+// the kinds nobody has looked at are left alone all the same.
+bool PauseHasMenu(int32_t kind)
+{
+    return kind == 0 || kind == 2;
+}
+
+} // namespace
+
 bool LiveGame::ReadPause(Pause& p) const
 {
     p = Pause();
@@ -1812,7 +1825,7 @@ bool LiveGame::ReadPause(Pause& p) const
     p.paused = true;
     p.by = look.by >= 0 && look.by < 8 ? look.by : -1;
     p.kind = look.kind;
-    if (found != PauseMenu || look.kind != 0) {
+    if (found != PauseMenu || !PauseHasMenu(look.kind)) {
         p.note = found == PauseNoMenu ? L"拿输入的窗口里没有暂停菜单" : found == PauseOdd ? why : L"不是普通的暂停";
         return true;
     }
@@ -1855,7 +1868,7 @@ LiveGame::PauseHandover LiveGame::HandPause(int to, std::wstring& detail)
         result = HandoverNoMenu;
     } else if (found == PauseOdd) {
         result = HandoverOdd;       // detail says what
-    } else if (look.kind != 0) {
+    } else if (!PauseHasMenu(look.kind)) {
         result = HandoverNoMenu;
         detail = Fmt(L"暂停方式 %d", look.kind);
     } else if (to == from) {

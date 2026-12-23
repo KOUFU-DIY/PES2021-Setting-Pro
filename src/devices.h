@@ -109,12 +109,11 @@ struct Config {
     enum Look { Auto, Light, Dark };
     Look theme = Auto;          // Auto follows Windows; only settable in the file ("Theme=auto|light|dark")
     bool checkRelease = true;   // look on GitHub for a newer release by itself; only settable in the file ("CheckUpdate=0|1")
-    // What can be asked for on any pad with LT, "back" and the right stick (see "asked for on a pad" in gui.cpp):
-    // whether that is on, and how long a long press takes. Only settable in the file ("HoldRefresh=0|1",
-    // "HoldRefreshSeconds=" 1..30); the program never writes them, so that a default which changes reaches
-    // everybody who did not choose a value.
+    // What can be asked for on any pad with LT, "back" and a face button (see "asked for on a pad" in gui.cpp):
+    // whether that is on. Only settable in the file ("HoldRefresh=0|1" - the name is from the time when it was
+    // done by holding); the program never writes it, so that a default which changes reaches everybody who did
+    // not choose a value.
     bool holdRefresh = true;
-    int holdSeconds = 2;
     std::wstring newerSeen;     // the newer release the last check found, "" when there was none ("[Update] Latest=")
     // The radar colours of both teams go back to "as the kits" whenever a match begins ("RadarReset=0|1"; the
     // switch is in the system settings window, the doing in gui.cpp). On where nothing was ever chosen.
@@ -218,6 +217,17 @@ private:
     std::vector<Handle> handles_;   // parallel to devices_
     std::vector<PadDevice> asleep_;     // the PS5 pads on Bluetooth that were left out because they are switched off
 };
+
+// Which of a pad's axes is held away from where it rests - far enough to count as input: its number (0..7: X Y Z
+// Rx Ry Rz and two sliders, as DirectInput has them) and how far away it is; -1 when none is.
+// base: where the axes rested when the pad was first read - not used for a PS5 pad, whose rest position is known:
+// the sticks (X Y Z Rz) in the middle, the two triggers (Rx Ry) at the low end. Sampling it went wrong for these
+// pads. Until a pad's first report is in, DirectInput hands out a made-up state with every axis exactly in the
+// middle, the triggers too; a PS5 pad on Bluetooth that nobody touches may send no report for a long time, so
+// that state was taken for the rest position - and from the first real reading on both triggers counted as pulled,
+// for good. (Every time since such a pad is taken over at once, 2026-12-24: what is read then is real.) For a PS5
+// pad the made-up state itself counts as nothing held.
+int HeldAxis(bool playStation, const long axis[8], const long base[8], long& delta);
 
 // A pad this tool has seen before.
 struct KnownPad {

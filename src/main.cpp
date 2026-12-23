@@ -3,6 +3,7 @@
 #include "app.h"
 #include "diag.h"
 #include "ds5.h"
+#include "forward.h"
 #include "log.h"
 #include "mapping.h"
 #include "release.h"
@@ -63,7 +64,8 @@ const wchar_t kHelp[] =
     L"  status      显示设置文件和游戏状态（--deep 输出更多诊断信息）\r\n"
     L"  diag        把完整的诊断快照写进日志，并把日志导出到桌面\r\n"
     L"  rumble test 让每只已连接的手柄依次震一下（左马达、右马达各 0.25 秒；有扳机马达的手柄接着震一下扳机），看哪些手柄能由本工具驱动震动\r\n"
-    L"  rumble [秒] 在本进程里运行震动转发并显示状态（默认 120 秒；平时由窗口在后台做）\r\n"
+    L"  rumble [秒] 在本进程里运行震动转发并显示状态（默认 120 秒；平时由窗口在后台做）。没有游戏时 PS5 手柄照样亮灯，\r\n"
+    L"              第 3 秒各震两下；结束时蓝牙连接的 PS5 手柄会关机\r\n"
     L"  version     显示本程序的版本，并到 GitHub 上看有没有新版本\r\n"
     L"\r\n"
     L"选项:\r\n"
@@ -218,25 +220,62 @@ int RunCli(HINSTANCE inst, const Cli& cli)
             }
             return 0;
         }
-        // The forwarding itself, in this process, saying what it does.
+        // The forwarding itself, in this process, saying what it does. Like the window it tells the thread which
+        // pads are connected and where each sits in the settings file: without a game that is what a PS5 pad's
+        // lights go by, and the PS5 pads on Bluetooth are taken on (RumbleBridge::SetPads). The file is only read.
         const int seconds = cli.argument.empty() ? 120 : std::max(1, _wtoi(cli.argument.c_str()));
         const bool strong = cfg.vibration == Config::VibrationStrong;
+        SettingsData table;
+        const bool haveTable = LoadSettings(cli.path, table) == LoadResult::Ok;
+        std::vector<RumbleBridge::Pad> pads;
+        for (const PadDevice& d : attached) {
+            if (d.ignored || d.path.empty()) continue;
+            RumbleBridge::Pad p;
+            p.path = d.path;
+            for (int n = 1; haveTable && n <= 8; n++)
+                if (GuidEq(table.hid[n].guid, d.instance)) p.seat = n;
+            pads.push_back(p);
+        }
         RumbleBridge bridge;
         bridge.SetLook(RumbleBridge::LookOf(cfg));
         bridge.SetQuiet(cfg.quietPads);
+        bridge.SetPads(pads);
         bridge.Start(strong ? RumbleBridge::Strong : RumbleBridge::Game, cfg.triggerPercent);
         Out(Fmt(L"震动转发运行 %d 秒（%s）；明细在日志里。", seconds, strong ? L"加强：带扳机马达" : L"原版"));
         RumbleBridge::Status last;
+        std::vector<std::wstring> said(pads.size());
+        bool taken = false;
         for (int tick = 0; tick < seconds * 2; tick++) {
             Sleep(500);
             const RumbleBridge::Status s = bridge.GetStatus();
             if (tick == 1 || s.watching != last.watching || s.bound != last.bound || s.pads != last.pads || s.gameOff != last.gameOff ||
-                s.commands != last.commands || s.triggerPads != last.triggerPads)
-                Out(Fmt(L"  读取游戏=%s  有手柄的控制器=%d  其中可震动=%d  带扳机=%d  游戏内震动选项=%s  已发送命令=%llu", s.watching ? L"是" : L"否",
-                    s.bound, s.pads, s.triggerPads, !s.watching ? L"-" : s.gameOff ? L"关" : L"开", s.commands));
+                s.commands != last.commands || s.triggerPads != last.triggerPads || s.lit != last.lit)
+                Out(Fmt(L"  读取游戏=%s  有手柄的控制器=%d  其中可震动=%d  带扳机=%d  游戏内震动选项=%s  亮灯的 PS5 手柄=%d  已发送命令=%llu",
+                    s.watching ? L"是" : L"否", s.bound, s.pads, s.triggerPads, !s.watching ? L"-" : s.gameOff ? L"关" : L"开", s.lit, s.commands));
             last = s;
+            // The PS5 pads on Bluetooth: what is known of each, whenever that changes.
+            for (size_t i = 0; i < pads.size(); i++) {
+                forward::Info info;
+                if (!forward::Lookup(pads[i].path, info)) continue;
+                taken = taken || info.sending;
+                const std::wstring state = info.state == forward::Info::Idle ? std::wstring(L"还没有接管") : forward::StateText(info);
+                const std::wstring text = Fmt(L"  蓝牙 PS5 手柄（控制器 %d）: %s%s%s  能发送=%d  电量=%d  固件=%04X", pads[i].seat, state.c_str(),
+                    info.why.empty() ? L"" : L"：", info.why.c_str(), (int)info.sending, info.battery, info.firmware);
+                if (text == said[i]) continue;
+                said[i] = text;
+                Out(text);
+            }
+            // Without a game: after three seconds every PS5 pad is given a short sign, to see that it gets there.
+            if (tick == 6 && !s.watching)
+                for (const RumbleBridge::Pad& p : pads) {
+                    bool bluetooth = false;
+                    if (!Ps5Path(p.path, bluetooth)) continue;
+                    Out(Fmt(L"  给 PS5 手柄（控制器 %d，%s）发两下震动：%s", p.seat, bluetooth ? L"蓝牙" : L"数据线",
+                        bridge.Pulse(p.path, 2) ? L"交给转发线程了" : L"转发线程没有拿着它"));
+                }
         }
         bridge.Stop();
+        if (taken) Out(L"结束：蓝牙连接的 PS5 手柄已经交还（关机），按一下 PS 键重新连上。");
         return 0;
     }
 

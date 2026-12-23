@@ -10,6 +10,9 @@
 // the vibration the other started.
 // A PS5 pad on Bluetooth gets all of that unless it is switched off (Look::radio): the pad is then read and
 // sent to by an object of its own (forward.h), which this thread tells what to do.
+// Without a game there is no vibration to forward, but a PS5 pad shows its lights all the same, and can be given
+// a sign: the thread then takes who sits where from this program's own table (SetPads). Other pads it leaves
+// alone until a game has them.
 #pragma once
 #include "common.h"
 
@@ -103,8 +106,8 @@ public:
         Game,       // the two motors, as the game drives them
         Strong,     // ... and the trigger motors follow the left motor; a PS5 pad shakes the harder way
     };
-    // What PS5 pads show while they sit on a controller of the running game (the numbers are those of Config:
-    // Lightbar, Leds).
+    // What PS5 pads show while they sit on a controller - of the running game, or without a game of this
+    // program's own table (the numbers are those of Config: Lightbar, Leds).
     struct Look {
         int lightbar = 0;
         uint32_t lightColour = 0;           // 0xRRGGBB, for the bar in one colour of the user's choosing
@@ -114,9 +117,22 @@ public:
     // What the options say about it.
     static Look LookOf(const Config& cfg);
 
+    // A connected pad as the window lists it, with the controller it sits on in this program's own table (1..8;
+    // 0 = none).
+    struct Pad {
+        std::wstring path;
+        int seat = 0;
+    };
+
     ~RumbleBridge() { Stop(); }
-    // Runs on a thread of its own until Stop. Does nothing while no game runs or the game is in XInput mode.
+    // Runs on a thread of its own until Stop. While no game runs, or the game is in XInput mode, it forwards no
+    // vibration; what it does then is said at SetPads.
     void Start(Mode mode, int triggerPercent);
+    // The connected pads and where they sit. While no game is read this is what says on which controller a PS5
+    // pad sits, for its lights; and the PS5 pads on Bluetooth among them are taken on (forward.h) wherever they
+    // sit, so that they shake, shine and tell their battery without a game. While a game is read, the game says
+    // who sits where. Never called: nothing is done without a game.
+    void SetPads(const std::vector<Pad>& pads);
     // Changes what a running bridge does.
     void Set(Mode mode, int triggerPercent);
     // Whether, during a match, a pad also gets the vibration of the other controllers of its own team (mates)
@@ -126,8 +142,9 @@ public:
     // The pads that are not to vibrate, by PadKey (devices.h).
     void SetQuiet(const std::vector<std::wstring>& keys);
     // Shakes one pad shortly, this many times: a sign to its player, or to find out which pad is which. True
-    // when the thread holds the pad and does it. False when it does not (no game is read, or the pad sits on no
-    // controller of the game): then nobody else talks to the pad, and the caller can do it itself.
+    // when the thread holds the pad and does it: the pad sits on a controller (see SetPads for what that means
+    // without a game), or it is a PS5 pad on Bluetooth that was taken on. False when it does not: then nobody
+    // else talks to the pad, and the caller can do it itself.
     bool Pulse(const std::wstring& hidPath, int pulses);
     void Stop();
     bool Running() const { return thread_ != nullptr; }
@@ -160,6 +177,7 @@ private:
     volatile LONG changes_ = 0;
     Look look_;
     std::vector<std::wstring> quiet_;
+    std::vector<Pad> pads_;
     struct Sign {
         std::wstring path;
         int pulses;
@@ -167,3 +185,12 @@ private:
     std::vector<Sign> signs_;               // asked for with Pulse, not yet taken up by the thread
     std::vector<std::wstring> held_;        // the pads the thread can shake right now, by device path
 };
+
+// Whether a device path is that of a PS5 pad (DualSense, DualSense Edge), and of one on Bluetooth - told from the
+// path alone, before anything is opened: a PS5 pad on Bluetooth is not to be touched by anybody but what looks
+// after it (ds5.h, forward.h).
+bool Ps5Path(const std::wstring& path, bool& bluetooth);
+// The pad on a controller (1..8) when no game says who sits where: the PS5 pad this program's table has there,
+// "" when it has none there or another kind of pad. Only a PS5 pad has something to show without a game; any
+// other pad is left to whoever wants to shake it.
+std::wstring Ps5PadOnSeat(const std::vector<RumbleBridge::Pad>& pads, int seat);

@@ -109,19 +109,13 @@ bool SamePath(const std::wstring& a, const std::wstring& b)
     return _wcsicmp(a.c_str(), b.c_str()) == 0;
 }
 
-// Whether a device path is that of a PS5 pad, and of one on Bluetooth - told from the path alone, before
-// anything is opened: a PS5 pad on Bluetooth is not to be touched at all (ds5.h).
-bool Ps5Path(const std::wstring& path, bool& bluetooth)
-{
-    std::wstring lower;
-    for (wchar_t ch : path) lower += (wchar_t)towlower(ch);
-    bluetooth = lower.find(L"{00001124-0000-1000-8000-00805f9b34fb}") != std::wstring::npos;
-    for (const wchar_t* pid : { L"0ce6", L"0df2" }) {       // DualSense, DualSense Edge
-        if (lower.find(std::wstring(L"vid_054c&pid_") + pid) != std::wstring::npos) return true;
-        if (lower.find(std::wstring(L"054c_pid&") + pid) != std::wstring::npos) return true;
-    }
-    return false;
-}
+// A sign on a PS5 pad on Bluetooth that sits on no controller: what looks after the pad does it.
+struct LooseSign {
+    forward::Radio* radio;
+    int left;               // as Seat::signLeft
+    ULONGLONG until;        // as Seat::signUntil
+    bool on;                // what the pad was last told
+};
 
 // The colours the game draws a team in on its radar when one of its nine fixed colours is chosen, by the number
 // of the option (1 white, 2 "black", 3 yellow, 4 orange, 5 red, 6 pink, 7 purple, 8 blue, 9 green): the
@@ -205,6 +199,28 @@ void Show(Seat& s, int c, const RumbleBridge::Look& look, const LiveGame::Player
 }
 
 } // namespace
+
+bool Ps5Path(const std::wstring& path, bool& bluetooth)
+{
+    std::wstring lower;
+    for (wchar_t ch : path) lower += (wchar_t)towlower(ch);
+    bluetooth = lower.find(L"{00001124-0000-1000-8000-00805f9b34fb}") != std::wstring::npos;
+    for (const wchar_t* pid : { L"0ce6", L"0df2" }) {       // DualSense, DualSense Edge
+        if (lower.find(std::wstring(L"vid_054c&pid_") + pid) != std::wstring::npos) return true;
+        if (lower.find(std::wstring(L"054c_pid&") + pid) != std::wstring::npos) return true;
+    }
+    return false;
+}
+
+std::wstring Ps5PadOnSeat(const std::vector<RumbleBridge::Pad>& pads, int seat)
+{
+    if (seat < 1 || seat > 8) return L"";
+    for (const RumbleBridge::Pad& p : pads) {
+        bool bluetooth = false;
+        if (p.seat == seat && Ps5Path(p.path, bluetooth)) return p.path;
+    }
+    return L"";
+}
 
 std::wstring XusbInterfaceOf(const std::wstring& hidPath)
 {
@@ -464,10 +480,26 @@ void RumbleBridge::SetQuiet(const std::vector<std::wstring>& keys)
     if (wake_) SetEvent(wake_);
 }
 
+void RumbleBridge::SetPads(const std::vector<Pad>& pads)
+{
+    bool same = false;
+    AcquireSRWLockExclusive(&lock_);
+    same = pads.size() == pads_.size();
+    for (size_t i = 0; same && i < pads.size(); i++) same = pads[i].seat == pads_[i].seat && _wcsicmp(pads[i].path.c_str(), pads_[i].path.c_str()) == 0;
+    if (!same) pads_ = pads;
+    ReleaseSRWLockExclusive(&lock_);
+    if (same) return;
+    InterlockedIncrement(&changes_);
+    if (wake_) SetEvent(wake_);
+}
+
 bool RumbleBridge::Pulse(const std::wstring& hidPath, int pulses)
 {
     if (!thread_ || hidPath.empty() || pulses < 1) return false;
-    bool taken = false;
+    // A PS5 pad on Bluetooth is shaken by what looks after it here or not at all: the thread is asked in any
+    // case, and does it if the pad has been taken on by then (it may have been a moment ago).
+    bool bluetooth = false;
+    bool taken = Ps5Path(hidPath, bluetooth) && bluetooth;
     AcquireSRWLockExclusive(&lock_);
     for (const std::wstring& held : held_)
         if (SamePath(held, hidPath)) taken = true;
@@ -572,17 +604,20 @@ void RumbleBridge::Run()
     Seat seat[8];
     Status st;
     ULONGLONG lastRefresh = 0;
-    bool watching = false, saidOff = false;
+    bool watching = false, saidWatching = false, saidOff = false;
     int logged = 0, saidMode = -1, saidPercent = -1;
     // What the window asked for, as far as it has been taken in.
     LONG seen = -1;
     Look look;
     std::vector<std::wstring> quiet;
+    std::vector<Pad> listed;            // the connected pads and where they sit in this program's table (SetPads)
     std::vector<std::wstring> held;     // what was last put into held_
     // The PS5 pads on Bluetooth that are read here and written into the game (forward.h). One is taken on when
-    // the game has it on a controller, and kept from then on - also while it has no controller, and while no
-    // game runs: the pad reports in a way only this program reads until it is switched off and on.
+    // the window lists it as connected or the game has it on a controller, and kept from then on - also while it
+    // has no controller, and while no game runs: the pad reports in a way only this program reads until it is
+    // switched off and on.
     std::vector<std::unique_ptr<forward::Radio>> radios;
+    std::vector<LooseSign> loose;       // signs under way on such pads that sit on no controller
 
     // Whose vibration is shared with whom (share_), and the side each controller plays on in the match that is
     // running: 1 = home, 2 = away, 0 = none, or no match.
@@ -612,41 +647,56 @@ void RumbleBridge::Run()
             seen = changes_;
             look = look_;
             quiet = quiet_;
+            listed = pads_;
             signs.swap(signs_);
             ReleaseSRWLockExclusive(&lock_);
         }
 
-        if (!watching || asked || now - lastRefresh >= kRefreshMs) {
-            // Who sits where, as the game itself has it.
+        // (Without a game a round is a second long, so this is every round then - but not every one of the
+        // short rounds a sign makes.)
+        if (asked || now - lastRefresh >= kRefreshMs) {
+            // Who sits where: as the game itself has it, or without a game as this program's table has it.
             lastRefresh = now;
             SettingsData mem;
             std::vector<LiveGame::GameDevice> devices;
             const bool ready = game.Open() == LiveGame::Ready && game.ReadSettings(mem) && !(mem.flags & F_XINPUT) && game.ReadDevices(devices);
-            if (ready != watching) Log(L"震动: %s", ready ? L"开始读取游戏（DirectInput 模式）" : L"停止读取游戏");
-            watching = ready;
+            if (ready != saidWatching) Log(L"震动: %s", ready ? L"开始读取游戏（DirectInput 模式）" : L"停止读取游戏");
+            watching = saidWatching = ready;
             if (!look.radio && !radios.empty()) {
                 // Switched off: the pads are given back. They are switched off for that, and come back the way
                 // the game reads them.
                 Log(L"震动: 「蓝牙完整功能」关掉了，交还 %d 只手柄", (int)radios.size());
                 for (Seat& s : seat) s.radio = nullptr;
+                loose.clear();
                 for (auto& r : radios) r->Stop(true);
                 radios.clear();
             }
-            if (look.radio && watching) {
-                for (const LiveGame::GameDevice& d : devices) {
-                    bool bluetooth = false, have = false;
-                    if (d.slot < 0 || !d.connected || !Ps5Path(d.path, bluetooth) || !bluetooth) continue;
-                    for (const auto& r : radios) have = have || SamePath(r->Path(), d.path);
-                    if (!have) radios.emplace_back(new forward::Radio(d.path));
-                }
+            if (look.radio) {
+                // The PS5 pads on Bluetooth that the game has on a controller, and those the window lists as
+                // connected - whether they sit anywhere or not, and whether a game runs or not.
+                const auto takeOn = [&](const std::wstring& path) {
+                    bool bluetooth = false;
+                    if (path.empty() || !Ps5Path(path, bluetooth) || !bluetooth) return;
+                    for (const auto& r : radios)
+                        if (SamePath(r->Path(), path)) return;
+                    radios.emplace_back(new forward::Radio(path));
+                };
+                if (watching)
+                    for (const LiveGame::GameDevice& d : devices)
+                        if (d.slot >= 0 && d.connected) takeOn(d.path);
+                for (const Pad& p : listed) takeOn(p.path);
             }
             st.bound = st.lit = st.radios = 0;
             for (int c = 0; c < 8; c++) {
                 Seat& s = seat[c];
                 std::wstring path;
-                if (watching)
+                if (watching) {
                     for (const LiveGame::GameDevice& d : devices)
                         if (d.slot == c && d.connected) path = d.path;
+                } else {
+                    // No game says who sits where: this program's table does, for the PS5 pads.
+                    path = Ps5PadOnSeat(listed, c + 1);
+                }
                 if (!SamePath(path, s.hidPath)) {
                     Release(s);
                     s.hidPath = path;
@@ -661,7 +711,7 @@ void RumbleBridge::Run()
                             s.leds = -1;
                             s.colour = 0xFFFFFFFF;
                         }
-                if (!s.hidPath.empty()) st.bound++;
+                if (watching && !s.hidPath.empty()) st.bound++;
                 if (s.Ps5()) st.lit++;
                 if (s.radio && s.radio->Sending()) st.radios++;
                 s.quiet = false;
@@ -675,17 +725,23 @@ void RumbleBridge::Run()
             const bool havePlayers = watching && (teams || share) && game.ReadPlayers(players) && (players.choosing || players.inMatch);
             // Vibration is shared during a match, among the controllers that play in it.
             for (int c = 0; c < 8; c++) side[c] = havePlayers && players.inMatch && players.seat[c].taken ? players.seat[c].side : 0;
-            // What PS5 pads show.
-            if (watching && st.lit) {
+            // What PS5 pads show - with a game or without one (then nobody plays for a team).
+            if (st.lit) {
                 int radar[2] = {};
-                const bool haveRadar = look.lightbar == Config::BarRadar && game.ReadRadarColours(radar);
+                const bool haveRadar = watching && look.lightbar == Config::BarRadar && game.ReadRadarColours(radar);
                 for (int c = 0; c < 8; c++)
                     if (seat[c].Ps5()) Show(seat[c], c, look, havePlayers ? &players : nullptr, haveRadar ? radar : nullptr, now);
             }
-            // The pads that can be given a sign through this thread.
+            // The pads that can be given a sign through this thread: those on a controller, and the pads on
+            // Bluetooth that are taken on but sit on none.
             std::vector<std::wstring> can;
             for (const Seat& s : seat)
                 if (s.CanShake()) can.push_back(s.hidPath);
+            for (const auto& r : radios) {
+                bool seated = false;
+                for (const Seat& s : seat) seated = seated || s.radio == r.get();
+                if (!seated && r->Sending()) can.push_back(r->Path());
+            }
             if (can != held) {
                 held = can;
                 AcquireSRWLockExclusive(&lock_);
@@ -695,20 +751,38 @@ void RumbleBridge::Run()
         }
 
         // The signs that were asked for begin now.
-        for (const Sign& sign : signs)
+        for (const Sign& sign : signs) {
+            bool begun = false;
             for (Seat& s : seat)
                 if (s.CanShake() && SamePath(s.hidPath, sign.path)) {
                     s.signLeft = 2 * sign.pulses - 1;
                     s.signUntil = now + kSignMs;
+                    begun = true;
                 }
-        // With the vibration off there is nothing to do round after round - unless a sign is under way, or
-        // something is still running that was started before it was switched off.
-        bool busy = mode != Off;
-        for (const Seat& s : seat) busy = busy || s.signLeft > 0 || s.motors.Running();
+            // A pad on Bluetooth that sits on no controller: what looks after it shakes it.
+            for (const auto& r : radios) {
+                if (begun || !r->Sending() || !SamePath(r->Path(), sign.path)) continue;
+                LooseSign* running = nullptr;
+                for (LooseSign& l : loose)
+                    if (l.radio == r.get()) running = &l;
+                if (!running) {
+                    loose.push_back({ r.get(), 0, 0, false });
+                    running = &loose.back();
+                }
+                running->left = 2 * sign.pulses - 1;
+                running->until = now + kSignMs;
+                begun = true;
+            }
+        }
+        // With the vibration off, and without a game, there is nothing to do round after round - unless a sign
+        // is under way, or something is still running that was started before.
+        const bool busy = mode != Off;
+        bool signing = !loose.empty();
+        for (const Seat& s : seat) signing = signing || s.signLeft > 0 || s.motors.Running();
 
-        LiveGame::Vibration v;
-        if (watching && mode != Off && !game.ReadVibration(v)) watching = false;       // the game went away: the next round finds out
-        if (watching && busy) {
+        LiveGame::Vibration v;      // nothing, unless a game says otherwise
+        if (watching && busy && !game.ReadVibration(v)) watching = false;       // the game went away: the next round finds out
+        if ((watching && busy) || signing) {
             bool off = false;
             int pads = 0, triggerPads = 0;
             // What every controller gets once the vibration of its team-mates or its opponents is added to its own.
@@ -717,8 +791,9 @@ void RumbleBridge::Run()
                 Seat& s = seat[c];
                 off = off || v.off[c];
                 if (!s.CanShake()) continue;
-                // The game's vibration reaches this pad unless all of it is off, or this pad's is.
-                const bool shaken = mode != Off && !s.quiet;
+                // The game's vibration reaches this pad unless all of it is off, or this pad's is - and there is
+                // none without a game.
+                const bool shaken = watching && busy && !s.quiet;
                 if (shaken) pads++;
                 if (shaken && mode == Strong && s.motors.fourMotors) triggerPads++;
                 uint8_t left = shaken && !v.off[c] ? XusbStrength(all.left[c]) : (uint8_t)0;
@@ -772,21 +847,38 @@ void RumbleBridge::Run()
                 if (!ok && !on) Log(L"震动: 控制器 %d 的停止命令没有发出去（错误 %lu）", c + 1, error);
                 st.commands++;
             }
-            if (mode != Off && off != saidOff) {
+            if (watching && busy && off != saidOff) {
                 saidOff = off;
                 Log(L"震动: 游戏内的「手柄振动」选项是%s的", off ? L"关" : L"开");
             }
-            st.gameOff = mode != Off && off;
+            st.gameOff = watching && busy && off;
             st.pads = pads;
             st.triggerPads = triggerPads;
         } else {
-            if (!watching) {
-                for (Seat& s : seat) Release(s);
-                st.bound = st.lit = st.radios = 0;
-            }
             st.pads = st.triggerPads = 0;
             st.gameOff = false;
         }
+        // The signs on pads that sit on no controller: on, off, on... through what looks after the pad.
+        for (size_t i = loose.size(); i-- > 0;) {
+            LooseSign& l = loose[i];
+            // (One that took a seat meanwhile is that seat's business from here on.)
+            bool seated = false;
+            for (const Seat& s : seat) seated = seated || s.radio == l.radio;
+            while (l.left > 0 && now >= l.until) {
+                l.left--;
+                l.until += kSignMs;
+            }
+            const bool on = !seated && l.left % 2 == 1;
+            if (on != l.on) {
+                l.radio->Vibrate(on ? kSignStrength : (uint8_t)0, on ? kSignStrength : (uint8_t)0, mode == Strong);
+                l.on = on;
+                st.commands++;
+            }
+            if (seated || l.left <= 0) loose.erase(loose.begin() + i);
+        }
+        // (The seats of a game that is gone are given up by the next look at who sits where; what was running on
+        // their pads has been stopped above.)
+        if (!watching) st.bound = 0;
         st.watching = watching;
         AcquireSRWLockExclusive(&lock_);
         status_ = st;
@@ -794,8 +886,9 @@ void RumbleBridge::Run()
 
         // Short rounds while there is something to shake, long ones otherwise. The window wakes the thread when
         // it asks for something.
+        const bool quick = (watching && busy) || signing;
         DWORD wait;
-        if (watching && busy && timer) {
+        if (quick && timer) {
             LARGE_INTEGER due;
             due.QuadPart = -(LONGLONG)kPollMs * 10000;
             SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
@@ -803,10 +896,14 @@ void RumbleBridge::Run()
             wait = WaitForMultipleObjects(3, any, FALSE, 1000);
         } else {
             HANDLE any[2] = { stop_, wake_ };
-            wait = WaitForMultipleObjects(2, any, FALSE, !watching ? 1000 : busy ? kPollMs : kIdleMs);
+            wait = WaitForMultipleObjects(2, any, FALSE, quick ? kPollMs : !watching ? 1000 : kIdleMs);
         }
         if (wait == WAIT_OBJECT_0) break;
     }
+    // A sign that is still running on a pad without a seat ends here.
+    for (const LooseSign& l : loose)
+        if (l.on) l.radio->Vibrate(0, 0, false);
+    loose.clear();
     for (Seat& s : seat) Release(s);
     // The pads on Bluetooth are given back: switched off, so that they come back the way the game reads them.
     for (auto& r : radios) r->Stop(true);

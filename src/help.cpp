@@ -15,10 +15,10 @@ struct Rc {
 };
 
 // layout, at 96 dpi: the same frame as the windows of options.cpp
-const float kW = 480, kH = 316;
+const float kW = 480, kH = 272;
 const float kCardX = 12, kCardW = kW - 24;
 const float kLeft = 26, kRight = kW - 26;
-const float kPadTop = 40, kPadRow = 44;         // what can be asked for on a pad: five rows with a remark each
+const float kPadTop = 40, kPadRow = 44;         // what can be asked for on a pad: four rows with a remark each
 const Rc kClose = { kW - 12 - 84, kH - 44, 84, 32 };
 
 struct Help {
@@ -84,18 +84,17 @@ void Paint(HDC dc)
     // What a player can ask for on a pad (PadTick in gui.cpp).
     const bool off = !s.holdRefresh;
     c.Text(L"手柄", 14, 10, 100, 28, t.text, Canvas::Left, true);
-    c.Text(off ? L"手柄快捷键已经在 config.ini 里关掉（HoldRefresh=0）" : L"按住 LT 和选择，再推右摇杆；只能按着这三样", 114, 10, kW - 128, 28,
+    c.Text(off ? L"手柄快捷键已经在 config.ini 里关掉（HoldRefresh=0）" : L"先按住 LT 和选择，再按一下这个键；只能按着这三样", 114, 10, kW - 128, 28,
         off ? t.warn : t.mute, Canvas::Right, false, 8.5f);
-    // The wording of the rows is the user's own.
-    const struct { const wchar_t* does; const wchar_t* how; const wchar_t* way; } asks[5] = {
-        { L"抢占 1 号并重置手柄", L"适用于无键盘选手且想当主机的情况", L"右摇杆 ↑" },
-        { L"让出 1 号并重置手柄", L"适用于无键盘选手且不想当主机的情况", L"右摇杆 ↓" },
-        { L"1 号留空并重置手柄", L"长按生效 适用于有键盘玩家的情况", L"右摇杆 ↑ / ↓" },
-        { L"切换主队雷达颜色", L"在比赛中快速切换主队雷达颜色", L"右摇杆 ←" },
-        { L"切换客队雷达颜色", L"在比赛中快速切换客队雷达颜色", L"右摇杆 →" },
+    // What the rows are called is the user's own wording.
+    const struct { const wchar_t* does; const wchar_t* how; const wchar_t* way; } asks[4] = {
+        { L"重置所有手柄", L"让游戏把所有手柄重新接入一次，座位不变", L"Y" },
+        { L"让出控制器 1 并重置所有手柄", L"适用于有键盘玩家的情况：1 号留给键盘", L"A" },
+        { L"切换主队雷达颜色", L"在比赛中快速切换主队雷达颜色", L"X" },
+        { L"切换客队雷达颜色", L"在比赛中快速切换客队雷达颜色", L"B" },
     };
-    Card(c, kPadTop, 5 * kPadRow);
-    for (int i = 0; i < 5; i++) {
+    Card(c, kPadTop, 4 * kPadRow);
+    for (int i = 0; i < 4; i++) {
         const float y = kPadTop + i * kPadRow;
         const wchar_t* const keys[5] = { L"LT", L"+", L"选择", L"+", asks[i].way };
         Row(c, y, i == 0, asks[i].does, asks[i].how, off);

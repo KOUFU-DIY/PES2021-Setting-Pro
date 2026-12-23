@@ -41,6 +41,32 @@ struct HeldKeys {
 };
 HeldKeys HeldIn(const HidRule rules[24], const PadState& state, const bool hasAxis[8]);
 bool SameHeld(const HeldKeys& a, const HeldKeys& b);
+
+// What is held on a pad, as far as the shortcuts on a pad go (PadTick in gui.cpp): two keys and one button of a
+// few, with nothing else.
+enum {
+    HeldOther,      // one of the two keys is not down: nothing can come of it
+    HeldBase,       // the two keys, and nothing else
+    HeldCombo,      // the two keys and exactly one of the buttons, and nothing else
+    HeldMore,       // the two keys and something that is not one of the buttons alone: nothing comes of that either
+    HeldNothing,    // nothing at all (PadHeld never says so: whoever knows that the pad is at rest does)
+};
+// first, second: the slots of the two keys. buttons: the slots of the buttons that count, `count` of them.
+// which: for HeldCombo, the place of the button in `buttons`.
+int PadHeld(const HeldKeys& held, int first, int second, const int* buttons, int count, int& which);
+// One pad's part in those shortcuts, from one look at it to the next.
+struct PadPress {
+    bool armed = false;         // at the last look the two keys were down by themselves, or nothing was: a button
+                                // counts now
+    bool blocked = false;       // nothing counts until one of the two keys was let go: the pad was seen at rest
+                                // (HeldNothing), or without one of them (HeldOther - when whoever keeps this
+                                // forgets it)
+};
+// held: what is held now. True when the button counts: it went down while the two keys were already down by
+// themselves, or all three went down at once on a pad that was at rest. Not when something else was held before -
+// LT and A, say, and then "back": that is no shortcut, it is somebody playing. A button that is held on counts
+// once; for the next the pad has to go back to the two keys alone, or to rest.
+bool PressCounts(PadPress& press, int held);
 // One thing to show for what is held: a function ("A", "LT"; a stick or the d-pad with an arrow for where it is
 // pushed: "左摇杆 ↖"), or a control without a function under its own name ("按钮 11").
 struct KeyCap {

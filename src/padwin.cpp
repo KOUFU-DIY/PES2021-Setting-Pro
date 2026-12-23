@@ -105,7 +105,7 @@ bool CanShakeNow(const PadRow& p) { return p.xbox || (p.playStation && (!OnRadio
 std::wstring RadioText(const PadRow& p)
 {
     if (!p.radioNote.empty()) return p.radioNote;
-    return Cfg().radio ? L"在游戏里入座后可用" : L"蓝牙完整功能关着：不震动，读不到电量";
+    return Cfg().radio ? L"等待接管" : L"蓝牙完整功能关着：不震动，读不到电量";
 }
 
 // Looks at the pads again, and every two seconds at the computer's sound; the window is drawn anew when
@@ -248,7 +248,7 @@ void Activate(int id)
         for (const PadRow& p : w.rows) held = held || p.forwarded || !p.radioNote.empty();
         cfg.radio = !cfg.radio;
         Changed(cfg.radio ? L"蓝牙完整功能 = 开" : L"蓝牙完整功能 = 关");
-        if (cfg.radio) Say(L"已开：蓝牙连接的 PS 手柄在游戏里入座后，震动、灯光、电量都可用。");
+        if (cfg.radio) Say(L"已开：蓝牙连接的 PS 手柄由本工具接管，震动、灯光、电量都可用，不用等游戏。");
         else if (held) Say(L"已关：手柄会关机，按一下 PS 键重新连上。");
     } else if (id == P_MATES) {
         cfg.shareMates = !cfg.shareMates;
@@ -543,7 +543,7 @@ void Paint(HDC dc)
         break;
     case PagePlayStation:
         DrawPlayStation(c);
-        hint = L"灯光在手柄入座之后生效；退出游戏或本工具，手柄恢复原样。";
+        hint = L"灯光在手柄入座之后生效，不用等游戏运行；球衣色、雷达色要进了比赛才有。退出本工具，手柄恢复原样。";
         break;
     }
 

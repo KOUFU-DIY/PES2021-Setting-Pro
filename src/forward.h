@@ -8,11 +8,15 @@
 // what was written - the game cannot tell (doc/settings-protocol.md, section 7.13; tried with the real pad and
 // the running game on 2026-12-18 and -19).
 //
-// On unless the user switches it off ("[Pads] Bluetooth=0"; "蓝牙完整功能" in the pads window). Nothing is sent
-// to a pad, nor is it opened, before all of this holds: the game runs and has the pad; DirectInput's objects in
-// the game are found where they are known to be, and laid out the way they are known; the game's memory can be
-// written; the pad's link has been up for half a second. Anything else leaves the pad as it is: read by the game
-// itself, silent and dark.
+// On unless the user switches it off ("[Pads] Bluetooth=0"; "蓝牙完整功能" in the pads window). A pad is taken -
+// opened, which is what makes it change - once its link has been up for half a second and one of two things
+// holds. Either no game runs: the pad then shakes, shines and tells its battery without a game, and its input is
+// written as soon as a game holds it (since 2026-12-24; before that a pad was only taken in a running game, and
+// users took the dark pad for a fault). Or the game that runs has the pad, DirectInput's objects in that game are
+// found where they are known to be and laid out the way they are known, and the game's memory can be written.
+// While a game runs for which that does not hold, a pad is left as it is: read by the game itself, silent and
+// dark. And a pad that was taken before such a game started is given back to it: its link is dropped, which
+// switches the pad off, and switched on again it reports the short way (MayTake, GameRefuses).
 //
 // Every write is checked first: the game still holds the pad's record, the record the same DirectInput device,
 // that device the same state - or nothing is written and the way is looked for anew. Half a second without a
@@ -38,7 +42,7 @@ struct Info {
     enum State {
         Idle,           // nothing was sent to the pad: the game reads it by itself
         Forwarding,     // the pad is read here, and what it does is written into the game
-        NoGame,         // the pad is read here; there is no game to write to right now
+        NoGame,         // the pad is read here; there is no game to write to right now (nothing wrong with that)
         Asleep,         // the pad is switched off, or out of reach
         NotHeld,        // the game does not have the pad (yet)
         Unknown,        // DirectInput is not laid out the way this program knows it: nothing is sent to the pad
@@ -48,10 +52,21 @@ struct Info {
     State state = Idle;
     std::wstring why;           // Unknown, Failed: what was found
     bool sending = false;       // the pad takes vibration and lights right now
+    bool gameOnly = false;      // it is not taken while no game runs: it has no address by which it could be given
+                                // back, or it had to be given back to a game once (see GameRefuses)
     int battery = -1;           // percent; -1 while the pad has not said
     bool charging = false, full = false;
     uint16_t firmware = 0;      // its "update version", 0 while not known
 };
+// Whether a pad may be opened, which makes it report the full way. found: its place in the running game is known
+// and can be written. away: without that, what is in the way (NoGame: no game runs, or one that is still
+// starting). alone: the pad may be taken while no game runs.
+bool MayTake(bool found, Info::State away, bool alone);
+// A game runs that cannot be given the pad's input - its memory cannot be written, DirectInput is not laid out
+// as known, or it is another build: it has to read the pad itself, so the pad is not taken, and one that was
+// taken before that game started is given back to it.
+bool GameRefuses(Info::State away);
+
 // False for a pad nobody looks after. Any thread.
 bool Lookup(const std::wstring& hidPath, Info& out);
 // One line for the user about a pad in this state; "" for Idle.

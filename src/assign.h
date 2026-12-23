@@ -64,14 +64,6 @@ struct AssignRequest {
                     // right. With `from` 1 somebody has to sit there: when no connected pad does, the pad that asked
                     // moves onto it. With `from` 2 it is the keyboard's: a connected pad that sits there moves to a
                     // free controller.
-        Grab,       // asked for on a pad (order[0]): it takes controller 1, whoever sits there and whatever `from`
-                    // says. What was on controller 1 goes to where the pad came from; when the pad had no controller,
-                    // to a free one, and failing that it is left without (it counts in leftOut). Everybody else
-                    // stays, and pads without a controller take free ones, as with Add.
-        Yield,      // asked for on a pad (order[0]) that does not want controller 1, which is not to be empty
-                    // either: when the pad sits there, it changes places with the connected pad on the lowest
-                    // controller behind it; when nobody sits there, that pad moves up (the pad that asked only if
-                    // there is no other). Everybody else stays, and pads without a controller take free ones.
     };
     Op op = Update;
     int from = 1;                   // first controller to use (2 leaves controller 1 empty for the keyboard player)
@@ -94,10 +86,8 @@ struct AssignResult {
     int placed = 0;             // connected pads that now have a controller
     int kept = 0;               // controllers still held for pads that are not connected
     int leftOut = 0;            // connected pads that did not fit
-    int moved = 0;              // Settle, Grab, Yield: the controller a pad was moved to for the sake of the first one; 0 = nobody was
-    GUID movedPad = {};         // ... and which pad (Yield: always the pad that asked)
-    GUID displaced = {};        // Grab: the pad that sat on controller 1 before, all zero when there was none.
-                                // Yield: the other pad that sits on controller 1 from now on, all zero when none moved there
+    int moved = 0;              // Settle: the controller a pad was moved to for the sake of the first one; 0 = nobody was
+    GUID movedPad = {};         // ... and which pad
     std::wstring message;
 };
 
