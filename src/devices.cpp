@@ -370,6 +370,7 @@ void Config::Load()
     ledBrightness = (int)GetPrivateProfileIntW(L"Pads", L"LedBrightness", 1, path.c_str());
     ledBrightness = std::min(std::max(ledBrightness, 0), 2);
     radio = GetPrivateProfileIntW(L"Pads", L"Bluetooth", 1, path.c_str()) != 0;
+    unlock = GetPrivateProfileIntW(L"Pads", L"Unlock", 1, path.c_str()) != 0;
     const std::wstring own = IniGet(path, L"Pads", L"LightColour");
     if (own.size() == 6) lightColour = wcstoul(own.c_str(), nullptr, 16) & 0xFFFFFF;
 }
@@ -408,6 +409,7 @@ void Config::Save() const
     WritePrivateProfileStringW(L"Pads", L"Leds", kLeds[leds], path.c_str());
     WritePrivateProfileStringW(L"Pads", L"LedBrightness", Fmt(L"%d", ledBrightness).c_str(), path.c_str());
     WritePrivateProfileStringW(L"Pads", L"Bluetooth", radio ? L"1" : L"0", path.c_str());
+    WritePrivateProfileStringW(L"Pads", L"Unlock", unlock ? L"1" : L"0", path.c_str());
     // Options of trial builds that never were released: the feel of the triggers, cursor colours of one's own.
     WritePrivateProfileStringW(L"Pads", L"Triggers", nullptr, path.c_str());
     WritePrivateProfileStringW(L"Pads", L"CursorColours", nullptr, path.c_str());

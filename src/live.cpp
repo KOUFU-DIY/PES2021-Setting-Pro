@@ -300,6 +300,44 @@ bool LiveGame::Write(uint64_t address, const void* buf, size_t size) const
     return process_ && writable_ && WriteProcessMemory(process_, (LPVOID)(uintptr_t)address, buf, size, &put) && put == size;
 }
 
+namespace {
+
+typedef LONG(NTAPI * NtProcessCall)(HANDLE);
+
+NtProcessCall NtProcess(const char* name)
+{
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    return ntdll ? (NtProcessCall)GetProcAddress(ntdll, name) : nullptr;
+}
+
+// One for the whole program: see LiveGame::Freeze.
+CRITICAL_SECTION* HoldLock()
+{
+    static CRITICAL_SECTION lock;
+    static const bool made = (InitializeCriticalSection(&lock), true);
+    (void)made;
+    return &lock;
+}
+
+} // namespace
+
+bool LiveGame::Freeze() const
+{
+    static const NtProcessCall suspend = NtProcess("NtSuspendProcess");
+    if (!process_ || !suspend) return false;
+    EnterCriticalSection(HoldLock());
+    if (suspend(process_) >= 0) return true;
+    LeaveCriticalSection(HoldLock());
+    return false;
+}
+
+void LiveGame::Thaw() const
+{
+    static const NtProcessCall resume = NtProcess("NtResumeProcess");
+    if (process_ && resume) resume(process_);
+    LeaveCriticalSection(HoldLock());
+}
+
 void LiveGame::Close()
 {
     if (process_) CloseHandle(process_);
@@ -761,7 +799,7 @@ int LiveGame::ApplyLight(const SettingsData& want, const LightPlan& plan)
     std::vector<ControllerState> now(plan.steps.size());
     // Nothing in the loop may wait for the game: it is frozen between suspend and resume.
     for (int attempt = 0; attempt < 100; attempt++) {
-        if (suspend(process_) < 0) return 0;
+        if (!Freeze()) return 0;
         int result = 0;
         bool busy = false;
         uint64_t manager = 0, owner = 0, begin = 0, end = 0;
@@ -805,7 +843,7 @@ int LiveGame::ApplyLight(const SettingsData& want, const LightPlan& plan)
                 }
             }
         }
-        resume(process_);
+        Thaw();
         if (result != 0) return result;
         if (!busy) return 0;
         Sleep(1);
@@ -941,7 +979,7 @@ int LiveGame::RenameDevices(const std::vector<std::wstring>& holders, bool& busy
     std::vector<Change> changes;
     // Nothing in the loop may wait for the game: it is frozen between suspend and resume.
     for (int attempt = 0; attempt < 100; attempt++) {
-        if (suspend(process_) < 0) return 0;
+        if (!Freeze()) return 0;
         int result = 0;
         busy = false;
         changes.clear();
@@ -1001,7 +1039,7 @@ int LiveGame::RenameDevices(const std::vector<std::wstring>& holders, bool& busy
                 result = !ok ? -1 : (int)changes.size();
             }
         }
-        resume(process_);
+        Thaw();
         for (const Change& c : changes)
             Log(L"游戏里改名%s: %s 的编号 %s -> %s（%s）", result < 0 ? L"（写入失败）" : L"", c.path.c_str(), GuidStr(c.from).c_str(),
                 GuidStr(c.to).c_str(), c.slot >= 0 ? Fmt(L"控制器 %d", c.slot + 1).c_str() : L"还没有绑定控制器");
@@ -1355,7 +1393,7 @@ int LiveGame::ResetBindings(const SettingsData& file, bool keepGuidMode)
     // Nothing in the loop may throw or block: the game is frozen between suspend and resume.
     std::vector<SlotEntry> table(256);
     for (int attempt = 0; attempt < 100; attempt++) {
-        if (suspend(process_) < 0) return 0;
+        if (!Freeze()) return 0;
         int result = 0;
         bool busy = false;
         uint64_t manager = 0, owner = 0, begin = 0, end = 0;
@@ -1392,7 +1430,7 @@ int LiveGame::ResetBindings(const SettingsData& file, bool keepGuidMode)
                 result = ok ? 1 : -1;
             }
         }
-        resume(process_);
+        Thaw();
         if (result != 0) return result;
         if (!busy) return 0;
         Sleep(1);
@@ -1759,7 +1797,7 @@ LiveGame::PauseHandover LiveGame::HandPause(int to, std::wstring& detail)
     }
     // Looked at and written with the game held still, so that it is written into what was looked at. Nothing
     // between suspend and resume may wait for the game.
-    if (suspend(process_) < 0) {
+    if (!Freeze()) {
         detail = L"停不住游戏";
         return HandoverOdd;
     }
@@ -1814,7 +1852,7 @@ LiveGame::PauseHandover LiveGame::HandPause(int to, std::wstring& detail)
         detail = Fmt(L"暂停菜单 %llX（优先级 %d）从控制器 %d 到控制器 %d，写了 %d/%d 处", (unsigned long long)look.menu, look.priority, from + 1, to + 1,
             (int)done, (int)_countof(steps));
     }
-    resume(process_);
+    Thaw();
     if (result != HandedOver) return result;
 
     // What stands there now, with the game running again.

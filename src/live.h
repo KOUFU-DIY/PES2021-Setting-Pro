@@ -206,6 +206,15 @@ public:
 
     static const wchar_t* StateText(State s);
 
+    // For what works on the game's memory by itself (unlock.h): plain reads and writes.
+    bool ReadAt(uint64_t address, void* buf, size_t size) const { return Read(address, buf, size); }
+    bool WriteAt(uint64_t address, const void* buf, size_t size) const { return Write(address, buf, size); }
+    // Holds the game still, and lets it go on. Whoever looks at the game and then writes what it saw does both
+    // in between: from Freeze to Thaw nobody else in this program - the main window, the threads beside it -
+    // holds the game or gets between the look and the write. Nothing in between may wait for the game.
+    bool Freeze() const;
+    void Thaw() const;
+
 private:
     bool Read(uint64_t address, void* buf, size_t size) const;
     bool Write(uint64_t address, const void* buf, size_t size) const;

@@ -25,7 +25,7 @@ const float kPageTop = 50;                      // below the tabs
 
 // Things that can be pointed at.
 enum {
-    P_NONE = 0, P_CLOSE, P_SOUND, P_OWN, P_RADIO, P_MATES, P_RIVALS,
+    P_NONE = 0, P_CLOSE, P_SOUND, P_OWN, P_RADIO, P_MATES, P_RIVALS, P_UNLOCK,
     P_TAB = 10,             // + Page
     P_VIB = 20,             // + Config::Vibration
     P_BAR = 30,             // + Config::Lightbar
@@ -256,6 +256,9 @@ void Activate(int id)
     } else if (id == P_RIVALS) {
         cfg.shareRivals = !cfg.shareRivals;
         Changed(cfg.shareRivals ? L"共享对手震动 = 开" : L"共享对手震动 = 关");
+    } else if (id == P_UNLOCK) {
+        cfg.unlock = !cfg.unlock;
+        Changed(cfg.unlock ? L"权限解锁 = 开" : L"权限解锁 = 关");
     } else if (id >= P_QUIET && id < P_QUIET + 100) {
         const size_t i = (size_t)(id - P_QUIET);
         if (i >= w.rows.size() || w.rows[i].key.empty()) return;
@@ -368,6 +371,17 @@ void DrawName(Canvas& c, const PadRow& p, float x, float y, float width, bool bo
     if (*link) DrawPadTag(c, x + name, y + 10, link, p.link == PadLink::Bluetooth ? t.text : t.sub);
 }
 
+// The switch that lets every pad do what the game lets one controller do alone (unlock.h), in a card of its own
+// below the pads.
+void DrawUnlock(Canvas& c, float top)
+{
+    const Theme& t = c.t;
+    DrawCard(c, top, 52);
+    c.Text(L"权限解锁", kLeft, top + 7, 250, 20, t.text);
+    c.Text(L"所有手柄都能操作菜单和选边；没选边的手柄也能暂停", kLeft, top + 27, 340, 17, t.mute, Canvas::Left, false, 8);
+    DrawSwitch(c, kRight - 36, top + 16, P_UNLOCK, Cfg().unlock);
+}
+
 // Every connected pad in a row: what it is and how it is connected, its battery, a short shake that tells it from
 // the others, and the switch of its vibration.
 void DrawPads(Canvas& c)
@@ -378,6 +392,7 @@ void DrawPads(Canvas& c)
     if (!count) {
         DrawCard(c, kPageTop, 2 * kRow);
         c.Text(L"没有连接手柄。", kLeft, kPageTop, kRight - kLeft, 2 * kRow, t.sub);
+        DrawUnlock(c, kPageTop + 2 * kRow + 10);
         return;
     }
     // Eight pads have to fit: the rows are lower from the seventh on.
@@ -414,6 +429,7 @@ void DrawPads(Canvas& c)
     if (count <= 6)
         c.Text(L"号码的底色是这个控制器在游戏里的光标颜色；开关管这只手柄震不震。", 14, kPageTop + rowH * count + 8, kW - 28, 20, t.mute, Canvas::Left, false,
             8.5f);
+    DrawUnlock(c, kPageTop + rowH * count + (count <= 6 ? 36.0f : 10.0f));
 }
 
 // How the pads shake: how hard, and whose vibration a pad gets besides its own.

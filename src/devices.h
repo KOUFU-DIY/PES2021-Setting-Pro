@@ -146,6 +146,10 @@ struct Config {
     // then reads the pad itself and writes its input into the game, which can no longer read it (forward.h). On
     // unless switched off.
     bool radio = true;
+    // What the game lets one controller do alone, every connected pad can do: work a menu that belongs to one
+    // controller, confirm or leave the side selection, pause a match while being on no side ("Unlock=0|1"; the
+    // doing is in unlock.h). On unless switched off.
+    bool unlock = true;
 
     void Load();
     void Save() const;

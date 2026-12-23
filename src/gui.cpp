@@ -14,6 +14,7 @@
 #include "playerwin.h"
 #include "release.h"
 #include "rumble.h"
+#include "unlock.h"
 #include "sysdata.h"
 #include "syswin.h"
 #include <dbt.h>
@@ -122,6 +123,7 @@ struct App {
     PadInput input;
     LiveGame live;
     RumbleBridge rumble;
+    PadUnlock unlock;
 
     // what the window shows
     PadLabel slotLabel[8];
@@ -429,6 +431,13 @@ void UpdatePlayers()
 // a pad that drops out for a moment is back sooner.
 const ULONGLONG kPauseGrace = 2000;
 
+// While the main window makes the game take pads in anew, or hands a menu to another controller, nothing of
+// unlock.h is switched on in the game.
+struct UnlockHeld {
+    UnlockHeld() { g->unlock.Hold(); }
+    ~UnlockHeld() { g->unlock.Release(); }
+};
+
 // On which controllers a pad is really there, as the game has them: the pad the game holds on the controller is
 // one this program sees connected. (What is set here may not have reached the game yet; and the game goes on
 // holding a pad on Bluetooth that was switched off.) False when the game cannot be read.
@@ -451,6 +460,8 @@ bool HandPauseToFirst(bool pad)
 {
     const int from = g->pause.menu;
     std::wstring detail;
+    // (The pads are put together again afterwards, for controller 1.)
+    const UnlockHeld held;
     const LiveGame::PauseHandover r = g->live.HandPause(0, detail);
     Log(L"暂停菜单: 控制器 %d 的手柄不在了，交给控制器 1: %s。%s", from + 1, LiveGame::HandoverText(r), detail.c_str());
     if (r != LiveGame::HandedOver) {
@@ -529,6 +540,20 @@ void WatchPause()
     if (!HandPauseToFirst(there[0])) g->handoverFailed = situation;
 }
 
+// Tells the thread that lets every pad work the menus (unlock.h) on which controllers a pad is really there:
+// the game goes on holding a pad on Bluetooth that was switched off, with its buttons as they last were.
+void WatchUnlock()
+{
+    bool there[8];
+    uint32_t present = 0xFF;
+    if (g->gameReady && PadsInGame(there)) {
+        present = 0;
+        for (int c = 0; c < 8; c++)
+            if (there[c]) present |= 1u << c;
+    }
+    g->unlock.SetPresent(present);
+}
+
 // Writes a full snapshot into the log (the same content as the "diag" command).
 void LogSnapshot(const wchar_t* why)
 {
@@ -599,6 +624,7 @@ void RefreshList(bool full)
 // rematch: a running game is to take all its pads in again, also when it holds this table already.
 void Commit(const SettingsData& next, const std::wstring& what, bool keepVacant, bool automatic, bool rematch = false)
 {
+    const UnlockHeld held;
     CommitResult c = CommitSettings(g->path, g->cur, next, !g->backupDone, g->cfg.live && !g->customPath,
         rematch ? LiveGame::Full : automatic ? LiveGame::LightOnly : LiveGame::Auto, g->live, g->roster, GamePads(), g->cfg);
     if (c.ok) {
@@ -694,6 +720,7 @@ void SyncGame(const wchar_t* why, bool retry)
     g->syncTried = situation;
     Log(L"自动应用（%s）: 游戏里的手柄表与设置不一致", why);
     const ULONGLONG start = GetTickCount64();
+    const UnlockHeld held;
     LiveGame::ApplyResult r = g->live.Apply(g->cur, LiveGame::LightOnly, pads);
     std::wstring message = DescribeLive(r, g->cur, pads, g->roster, g->cfg);
     LogLive(r, GetTickCount64() - start, message, g->live, g->cur, pads);
@@ -804,6 +831,7 @@ void ApplyNow()
     const bool synced = g->live.Open() == LiveGame::Ready && g->live.InSync(g->cur, pads);
     Log(L"应用: %s", synced ? L"已经一致，让游戏重新匹配所有手柄" : L"有改动未应用");
     const ULONGLONG start = GetTickCount64();
+    const UnlockHeld held;
     LiveGame::ApplyResult r = g->live.Apply(g->cur, synced ? LiveGame::Full : LiveGame::Auto, pads);
     std::wstring message = DescribeLive(r, g->cur, pads, g->roster, g->cfg);
     LogLive(r, GetTickCount64() - start, message, g->live, g->cur, pads);
@@ -824,6 +852,17 @@ void ApplyVibration()
     g->rumble.SetShare(g->cfg.shareMates, g->cfg.shareRivals);
     g->rumble.Start(g->cfg.vibration == Config::VibrationOff ? RumbleBridge::Off :
         g->cfg.vibration == Config::VibrationStrong ? RumbleBridge::Strong : RumbleBridge::Game, g->cfg.triggerPercent);
+}
+
+// Starts the thread that lets every pad do what the game lets one controller do alone (unlock.h), or tells it
+// what the option says now.
+void ApplyUnlock()
+{
+    if (g->customPath) {
+        g->unlock.Stop();
+        return;
+    }
+    g->unlock.Start(g->cfg.unlock);
 }
 
 // ---------------------------------------------------------------- the windows for the other settings (options.h)
@@ -988,6 +1027,7 @@ void ShowPadsWindow()
     host.changed = []() {
         g->cfg.Save();
         ApplyVibration();
+        ApplyUnlock();
         UpdateGame();
         Repaint();
     };
@@ -2138,6 +2178,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SetTimer(hwnd, T_GAME, 2000, nullptr);
         if (g->cfg.checkRelease) SetTimer(hwnd, T_RELEASE, kReleaseFirst, nullptr);
         ApplyVibration();
+        ApplyUnlock();
         return 0;
     }
     case WM_DPICHANGED: {
@@ -2210,6 +2251,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 UpdatePlayers();
                 WatchMatch();
                 WatchPause();
+                WatchUnlock();
             }
             // Every five seconds: is a pad's battery due to be asked for again?
             if (g->polls % 100 == 0 && !g->enumPending) WatchBatteries(false);
@@ -2269,6 +2311,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_DESTROY:
         Log(L"窗口关闭");
         StopBuzz();
+        g->unlock.Stop();
         g->rumble.Stop();
         TrayRemove();
         if (g->deviceNotify) UnregisterDeviceNotification(g->deviceNotify);
