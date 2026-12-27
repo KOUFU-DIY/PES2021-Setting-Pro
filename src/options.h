@@ -42,6 +42,11 @@ struct HeldKeys {
 HeldKeys HeldIn(const HidRule rules[24], const PadState& state, const bool hasAxis[8]);
 bool SameHeld(const HeldKeys& a, const HeldKeys& b);
 
+// Which pad the picture of the shortcuts window shows. held: for every pad what is held on it, as bits by button
+// slot. now: the pad it shows (an index into `held`), -1 none. A pad keeps the picture as long as something is
+// held on it; after that the first pad with something held gets it.
+int PictureOwner(const std::vector<uint32_t>& held, int now);
+
 // What is held on a pad, as far as the shortcuts on a pad go (PadTick in gui.cpp): two keys and one button of a
 // few, with nothing else.
 enum {

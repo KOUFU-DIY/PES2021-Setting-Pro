@@ -67,6 +67,9 @@ struct AssignRequest {
     };
     Op op = Update;
     int from = 1;                   // first controller to use (2 leaves controller 1 empty for the keyboard player)
+    // Settle with `from` 1: the pad that asked takes the first controller, whoever sits there. That one goes to
+    // where the pad came from; when it had no controller, to a free one.
+    bool take = false;
     std::vector<GUID> order;
     const Seats* seats = nullptr;   // Add: lets a returning pad take the controller it had
     // Add: connected pads that are not to be seated now. They wait until their player presses something (see
@@ -88,6 +91,8 @@ struct AssignResult {
     int leftOut = 0;            // connected pads that did not fit
     int moved = 0;              // Settle: the controller a pad was moved to for the sake of the first one; 0 = nobody was
     GUID movedPad = {};         // ... and which pad
+    int displaced = 0;          // Settle with `take`: where the connected pad went that sat on the first controller; 0 = none did
+    GUID displacedPad = {};     // ... and which pad
     std::wstring message;
 };
 

@@ -30,6 +30,8 @@ const uint64_t kWinLists = 0x08, kWinList = 0x18, kWinEntry = 0x10, kWinFocus = 
 const uint64_t kVtSide = 0x2715608;         // menu::SideSelectEach: a controller's window in the side selection
 const uint64_t kVtTitle = 0x2668880;        // menu::TitleStart: the title screen, "press any button"
 const uint64_t kVtTeam = 0x271C8C8;         // menu::TeamSelectCommon: the window in which a side chooses its team
+const uint64_t kVtPlan = 0x261A968;         // matchPlan::MainMenu: the window in which a side sets up its game plan
+const uint8_t kTeam = 1, kPlan = 2;         // (which of the two a side's window is)
 const uint64_t kRvaGlobal = 0x3705E10, kGlobalSystem = 0x50;    // the way to the system data (as in live.cpp) ...
 const uint64_t kSysSides = 0x3F308 + 0x2D;  // ... and in it the side of each controller, as last confirmed
 const uint8_t kHome = 1, kAway = 2;         // (0: on neither)
@@ -158,7 +160,7 @@ struct Look {
     std::vector<uint64_t> windows[kControllers];
     uint64_t focus[kControllers] = {};
     bool title = false;                     // the window of controller 1 that takes the input is the title screen
-    bool team[kControllers] = {};           // the controller has a window of the team selection
+    uint8_t ofSide[kControllers] = {};      // the controller has a window that is its side's: kTeam, kPlan; 0 none
     uint8_t side[kControllers] = {};        // which side each controller is on (kHome, kAway); 0 also when not looked at
     uint64_t match = 0, pause = 0;
     int32_t pauser = -1, pauseKind = -1;
@@ -250,16 +252,17 @@ Look LookAt(const Mem& m)
             if (window && vtable == base + kVtFooter) continue;
             s.windows[i].push_back(window);
             if (window && vtable == base + kVtSide) s.sides[i] = SideWindow(m, window, i);
-            if (window && vtable == base + kVtTeam) s.team[i] = true;
+            if (window && vtable == base + kVtTeam) s.ofSide[i] = kTeam;
+            if (window && vtable == base + kVtPlan) s.ofSide[i] = kPlan;
         }
         const uint64_t focus = At<uint64_t>(lists, kWinFocus + 16 * i);
         s.focus[i] = focus && m.U64(focus) == base + kVtFooter ? 0 : focus;
     }
     s.title = s.focus[0] && m.U64(s.focus[0]) == base + kVtTitle;
-    // Who is on which side matters in the team selection only: looked at when one is up.
-    bool teams = false;
-    for (bool t : s.team) teams = teams || t;
-    if (teams) {
+    // Who is on which side matters where a side has a window of its own: looked at when one is up.
+    bool sides = false;
+    for (uint8_t kind : s.ofSide) sides = sides || kind;
+    if (sides) {
         const uint64_t global = m.U64(base + kRvaGlobal), sys = global ? m.U64(global + kGlobalSystem) : 0;
         uint8_t side[kControllers];
         bool sane = sys && m.Read(sys + kSysSides, side, sizeof side);
@@ -474,15 +477,17 @@ void SetMask(const Mem& m, const Look& s, uint32_t mask)
     m.Put<uint32_t>(s.man + kMask, mask);
 }
 
-// ---- the team selection
-// Before a match each side chooses its team in a window of its own (menu::TeamSelectCommon). The window belongs to
+// ---- the windows of a side: the team selection, and the game plan before a match
+// Before a match each side chooses its team in a window of its own (menu::TeamSelectCommon), and then sets up its
+// game plan in another (matchPlan::MainMenu, with whatever that opens on top of itself). Such a window belongs to
 // the first controller of the side, and it alone is asked: the others on that side have no window. The merged pad
 // is no way out here - the game keeps one, and the lowest bit of its mask has to stay controller 1. Instead the
 // controller the window belongs to is made to take its input from the pad of whoever on its side presses
 // something. A game pad tells what is newly pressed from what itself read the frame before (exe+0x1B563A0), not
 // from the pad it reads: the button that is held at the moment of the change counts as pressed in the next frame.
 
-// A side's window in the team selection: the controller it belongs to, and the others of that side with a pad.
+// A side's window: the controller it belongs to, and the others of that side with a pad. (During a match the game
+// plan is the window of whoever opened it, and a moment later his pad plays again: that is left alone.)
 struct Shared {
     int owner = 0;
     std::vector<int> others;
@@ -493,7 +498,7 @@ std::vector<Shared> SharedWindows(const Look& s, uint32_t present)
     std::vector<Shared> out;
     if (s.match) return out;
     for (int i = 0; i < kControllers; i++) {
-        if (!s.team[i] || !s.focus[i] || !s.users[i] || !s.pads[i] || (s.side[i] != kHome && s.side[i] != kAway)) continue;
+        if (!s.ofSide[i] || !s.focus[i] || !s.users[i] || !s.pads[i] || (s.side[i] != kHome && s.side[i] != kAway)) continue;
         Shared w;
         w.owner = i;
         for (int j = 0; j < kControllers; j++)
@@ -959,13 +964,14 @@ void Run(Io& io, double minutes, bool follow)
                 still.insert(still.end(), more.begin(), more.end());
                 opened.swap(still);
             }
-            // The team selection: the pads of a side take turns at their side's window (see SharedWindows). Not
-            // where the menu is one controller's alone: there the merged pad does it, as everywhere.
+            // The team selection and the game plan before a match: the pads of a side take turns at their side's
+            // window (see SharedWindows). Not where the menu is one controller's alone: there the merged pad
+            // does it, as everywhere.
             const std::vector<Shared> shared = follow && on < 0 && !reason.empty() ? SharedWindows(s, io.Present()) : std::vector<Shared>();
             if (shared.empty()) {
                 if (turns && !s.on.empty()) {
                     SwitchOff(io, rest);
-                    io.Say(L"关闭了：选队界面没有了，或者那一方只剩一只手柄");
+                    io.Say(L"关闭了：各方自己的窗口没有了，或者那一方只剩一只手柄");
                 }
                 turns = hasHeld = false;
                 sharing.clear();
@@ -974,9 +980,11 @@ void Run(Io& io, double minutes, bool follow)
                 for (int i = 0; i < kControllers; i++) held[i] = s.pads[i] ? Held(m, s.pads[i]) : 0;
                 if (!hasHeld) memcpy(heldBefore, held, sizeof held);    // what is held as the screen comes up is no new press
                 std::wstring words;
+                bool plan = false;
                 for (const Shared& w : shared) {
                     std::vector<int> all{ w.owner };
                     all.insert(all.end(), w.others.begin(), w.others.end());
+                    plan = plan || s.ofSide[w.owner] == kPlan;
                     words += (words.empty() ? L"" : L"；") + NamesOf(all) +
                              Fmt(L" 同在%s，谁按键谁操作控制器 %d 的窗口", s.side[w.owner] == kHome ? L"主队" : L"客队", w.owner + 1);
                     const int has = PadOf(s, s.inputs[w.owner]);        // whose pad the window listens to
@@ -1002,9 +1010,10 @@ void Run(Io& io, double minutes, bool follow)
                     if (!sharesStill && PadOf(s, s.inputs[who]) >= 0 && Lend(io, m, who, who, io.Present()))
                         io.Say(Fmt(L"写入：控制器 %d 改回从自己的手柄取输入", who + 1));
                 }
+                words = (plan ? L"阵型界面：" : L"选队界面：") + words;
                 if (words != sharing) {
                     sharing = words;
-                    io.Say(L"选队界面：" + words);
+                    io.Say(words);
                 }
                 memcpy(heldBefore, held, sizeof held);
                 hasHeld = true;

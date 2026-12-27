@@ -54,6 +54,12 @@ public:
     // A small flash of lightning: what stands next to it is being charged.
     void Bolt(float cx, float cy, Gdiplus::Color c);
     void Icon(HICON icon, float x, float y, float size);
+    // An ellipse, filled; the outline of a circle, so wide; a straight line, so wide.
+    void Oval(float cx, float cy, float rx, float ry, Gdiplus::Color c);
+    void Ring(float cx, float cy, float r, float width, Gdiplus::Color c);
+    void Line(float x1, float y1, float x2, float y2, float width, Gdiplus::Color c);
+    // A picture into a box with rounded corners: of the picture's rows, the ones from `top` on, `rows` of them.
+    void Picture(Gdiplus::Image* image, float x, float y, float w, float h, float r, int top, int rows);
 
     const Theme& t;
 

@@ -205,3 +205,36 @@ void Canvas::Icon(HICON icon, float x, float y, float size)
     DrawIconEx(dc, (int)(x * k_), (int)(y * k_), icon, (int)(size * k_), (int)(size * k_), 0, nullptr, DI_NORMAL);
     g_.ReleaseHDC(dc);
 }
+
+void Canvas::Oval(float cx, float cy, float rx, float ry, Color c)
+{
+    Gdiplus::SolidBrush brush(c);
+    g_.FillEllipse(&brush, Gdiplus::RectF((cx - rx) * k_, (cy - ry) * k_, 2 * rx * k_, 2 * ry * k_));
+}
+
+void Canvas::Ring(float cx, float cy, float r, float width, Color c)
+{
+    Gdiplus::Pen pen(c, width * k_);
+    g_.DrawEllipse(&pen, Gdiplus::RectF((cx - r) * k_, (cy - r) * k_, 2 * r * k_, 2 * r * k_));
+}
+
+void Canvas::Line(float x1, float y1, float x2, float y2, float width, Color c)
+{
+    Gdiplus::Pen pen(c, width * k_);
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+    g_.DrawLine(&pen, x1 * k_, y1 * k_, x2 * k_, y2 * k_);
+}
+
+void Canvas::Picture(Gdiplus::Image* image, float x, float y, float w, float h, float r, int top, int rows)
+{
+    if (!image) return;
+    Gdiplus::GraphicsPath p;
+    RoundPath(p, x * k_, y * k_, w * k_, h * k_, r * k_);
+    const Gdiplus::GraphicsState state = g_.Save();
+    g_.SetClip(&p);
+    g_.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+    // (Half a pixel in from the edge of what is taken, or the rows next to it would shine through at the rim.)
+    g_.DrawImage(image, Gdiplus::RectF(x * k_, y * k_, w * k_, h * k_), 0.0f, (float)top, (float)image->GetWidth(), (float)rows, Gdiplus::UnitPixel);
+    g_.Restore(state);
+}

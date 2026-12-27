@@ -233,6 +233,14 @@ int PadHeld(const HeldKeys& held, int first, int second, const int* buttons, int
     return pressed == 0 ? HeldBase : pressed == 1 ? HeldCombo : HeldMore;
 }
 
+int PictureOwner(const std::vector<uint32_t>& held, int now)
+{
+    if (now >= 0 && now < (int)held.size() && held[now]) return now;
+    for (size_t i = 0; i < held.size(); i++)
+        if (held[i]) return (int)i;
+    return -1;
+}
+
 bool PressCounts(PadPress& press, int held)
 {
     if (held == HeldNothing) press.blocked = false;

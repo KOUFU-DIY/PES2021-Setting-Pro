@@ -339,7 +339,29 @@ AssignResult BuildAssignment(const SettingsData& cur, const std::vector<PadDevic
             // The first controller is put right. A pad that moves takes its buttons along: they are found by its GUID.
             auto present = [&](int n) { return !GuidIsNull(slot[n]) && FindAttached(attached, slot[n]); };
             const GUID asked = !rq.order.empty() && FindAttached(attached, rq.order[0]) ? rq.order[0] : GUID();
-            if (from == 1 && !present(1) && !GuidIsNull(asked)) {
+            if (from == 1 && rq.take && !GuidIsNull(asked)) {
+                // The pad that asked takes controller 1, whoever sits there. Whoever sat there - or what was held
+                // there for a pad that is not connected - goes to where the pad came from. A pad that had no
+                // controller sends it to the lowest free one, or else to the lowest that is held for a pad which
+                // is not connected.
+                if (!GuidEq(slot[1], asked)) {
+                    int to = 0;
+                    for (int n = 2; n <= 8 && !to; n++)
+                        if (GuidEq(slot[n], asked)) to = n;
+                    for (int n = 2; n <= 8 && !to; n++)
+                        if (GuidIsNull(slot[n])) to = n;
+                    for (int n = 2; n <= 8 && !to; n++)
+                        if (!present(n)) to = n;
+                    if (present(1) && to) {
+                        r.displaced = to;
+                        r.displacedPad = slot[1];
+                    }
+                    if (to) slot[to] = slot[1];
+                    slot[1] = asked;
+                    r.moved = 1;
+                    r.movedPad = asked;
+                }
+            } else if (from == 1 && !present(1) && !GuidIsNull(asked)) {
                 // Nobody sits on controller 1: the pad that asked does from now on. What was held there for a pad
                 // that is not connected goes to where the pad came from, or to a free controller.
                 int was = 0, spare = 0;      // where the pad sits now; the lowest empty controller
