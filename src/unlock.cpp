@@ -28,6 +28,11 @@ const int kControllers = 8;
 // In the window manager: a vector of windows for each controller, and the window of each that takes the input.
 const uint64_t kWinLists = 0x08, kWinList = 0x18, kWinEntry = 0x10, kWinFocus = 0xC8, kWinSize = 0x148;
 const uint64_t kVtSide = 0x2715608;         // menu::SideSelectEach: a controller's window in the side selection
+const uint64_t kVtTitle = 0x2668880;        // menu::TitleStart: the title screen, "press any button"
+const uint64_t kVtTeam = 0x271C8C8;         // menu::TeamSelectCommon: the window in which a side chooses its team
+const uint64_t kRvaGlobal = 0x3705E10, kGlobalSystem = 0x50;    // the way to the system data (as in live.cpp) ...
+const uint64_t kSysSides = 0x3F308 + 0x2D;  // ... and in it the side of each controller, as last confirmed
+const uint8_t kHome = 1, kAway = 2;         // (0: on neither)
 const uint64_t kWinContext = 0x88, kWinHasPad = 0x90;   // in a window: its context; in that kind of window: the
                                                         // controller has a pad, then: it is the selection before a match
 const uint64_t kCtxUser = 0x114, kCtxActions = 0x120;   // in the context: the controller; how each action is taken:
@@ -152,6 +157,9 @@ struct Look {
     bool steady = false;                    // the game has built the merged pad for the mask and is done with it
     std::vector<uint64_t> windows[kControllers];
     uint64_t focus[kControllers] = {};
+    bool title = false;                     // the window of controller 1 that takes the input is the title screen
+    bool team[kControllers] = {};           // the controller has a window of the team selection
+    uint8_t side[kControllers] = {};        // which side each controller is on (kHome, kAway); 0 also when not looked at
     uint64_t match = 0, pause = 0;
     int32_t pauser = -1, pauseKind = -1;
     Side sides[kControllers];
@@ -242,9 +250,21 @@ Look LookAt(const Mem& m)
             if (window && vtable == base + kVtFooter) continue;
             s.windows[i].push_back(window);
             if (window && vtable == base + kVtSide) s.sides[i] = SideWindow(m, window, i);
+            if (window && vtable == base + kVtTeam) s.team[i] = true;
         }
         const uint64_t focus = At<uint64_t>(lists, kWinFocus + 16 * i);
         s.focus[i] = focus && m.U64(focus) == base + kVtFooter ? 0 : focus;
+    }
+    s.title = s.focus[0] && m.U64(s.focus[0]) == base + kVtTitle;
+    // Who is on which side matters in the team selection only: looked at when one is up.
+    bool teams = false;
+    for (bool t : s.team) teams = teams || t;
+    if (teams) {
+        const uint64_t global = m.U64(base + kRvaGlobal), sys = global ? m.U64(global + kGlobalSystem) : 0;
+        uint8_t side[kControllers];
+        bool sane = sys && m.Read(sys + kSysSides, side, sizeof side);
+        for (uint8_t v : side) sane = sane && v <= kAway;
+        if (sane) memcpy(s.side, side, sizeof side);
     }
     s.match = m.U64(base + kRvaMatch);
     s.pause = m.U64(base + kRvaPause);
@@ -454,6 +474,69 @@ void SetMask(const Mem& m, const Look& s, uint32_t mask)
     m.Put<uint32_t>(s.man + kMask, mask);
 }
 
+// ---- the team selection
+// Before a match each side chooses its team in a window of its own (menu::TeamSelectCommon). The window belongs to
+// the first controller of the side, and it alone is asked: the others on that side have no window. The merged pad
+// is no way out here - the game keeps one, and the lowest bit of its mask has to stay controller 1. Instead the
+// controller the window belongs to is made to take its input from the pad of whoever on its side presses
+// something. A game pad tells what is newly pressed from what itself read the frame before (exe+0x1B563A0), not
+// from the pad it reads: the button that is held at the moment of the change counts as pressed in the next frame.
+
+// A side's window in the team selection: the controller it belongs to, and the others of that side with a pad.
+struct Shared {
+    int owner = 0;
+    std::vector<int> others;
+};
+
+std::vector<Shared> SharedWindows(const Look& s, uint32_t present)
+{
+    std::vector<Shared> out;
+    if (s.match) return out;
+    for (int i = 0; i < kControllers; i++) {
+        if (!s.team[i] || !s.focus[i] || !s.users[i] || !s.pads[i] || (s.side[i] != kHome && s.side[i] != kAway)) continue;
+        Shared w;
+        w.owner = i;
+        for (int j = 0; j < kControllers; j++)
+            if (j != i && s.pads[j] && (present >> j & 1) && s.side[j] == s.side[i] && s.windows[j].empty() && !s.focus[j]) w.others.push_back(j);
+        if (!w.others.empty()) out.push_back(w);
+    }
+    return out;
+}
+
+// The controller whose own pad this is; -1: nobody's.
+int PadOf(const Look& s, uint64_t pad)
+{
+    for (int i = 0; i < kControllers; i++)
+        if (pad && s.pads[i] == pad) return i;
+    return -1;
+}
+
+// Makes a controller take its input from the pad of another one on its side - or from its own again, from == who.
+// With the game held still, after it was looked at once more. False: not at this moment, nothing was written.
+bool Lend(Io& io, const Mem& m, int who, int from, uint32_t present)
+{
+    Frozen still(io);
+    const Look s = LookAt(m);
+    if (s.locked || !s.users[who] || !s.pads[who] || !s.pads[from] || s.renew[who] || s.renew[from]) return false;
+    if (from != who) {
+        bool fits = false;
+        for (const Shared& w : SharedWindows(s, present))
+            if (w.owner == who)
+                for (int j : w.others) fits = fits || j == from;
+        if (!fits) return false;
+    }
+    const uint64_t now = s.inputs[who], to = s.pads[from];
+    if (now == to) return true;
+    if (PadOf(s, now) < 0) return false;        // what it listens to is nobody's own pad: not for this to change
+    int32_t nowRefs = 0, toRefs = -1;
+    if (!m.Get(now + kRefs, nowRefs) || !m.Get(to + kRefs, toRefs) || nowRefs < 1 || toRefs < 0 || toRefs >= 1000) return false;
+    // In this order a write that fails leaves an object with an owner too many, never too few.
+    m.Put<int32_t>(to + kRefs, toRefs + 1);
+    m.Put<uint64_t>(s.users[who] + kPadHid, to);
+    m.Put<int32_t>(now + kRefs, nowRefs - 1);
+    return true;
+}
+
 void WaitFrames(const Mem& m, uint32_t frames, double seconds = 2.0)
 {
     const uint32_t start = m.U32(m.io.base + kRvaFrame);
@@ -592,7 +675,15 @@ struct PauseButton {
 
 } // namespace
 
-void SwitchOn(Io& io, int& whoOut, uint32_t& maskOut)
+// The game's own mask on the screen that is up: 0 on the title screen, 1 everywhere else. The game sets it to 1
+// the moment a button is pressed on the title screen (exe+0xA9A6C0, which asks controller 1 alone), and back to 0
+// in two places that lead there again; nothing else of the game writes it.
+uint32_t MaskOfScreen(const Look& s)
+{
+    return s.title ? 0 : 1;
+}
+
+void SwitchOn(Io& io, int& whoOut, uint32_t& maskOut, uint32_t* restOut)
 {
     const Mem m(io);
     Look s = LookTwice(m);
@@ -604,7 +695,14 @@ void SwitchOn(Io& io, int& whoOut, uint32_t& maskOut)
     bool others = false;
     for (int i = 0; i < kControllers; i++) others = others || (i != who && s.pads[i] && (mask >> i & 1));
     if (!others) throw Odd{ Fmt(L"除了控制器 %d，没有别的手柄", who + 1) };
-    if (s.mask != 1 && s.mask != mask) throw Odd{ Fmt(L"掩码是 0x%X，不是 0x1", s.mask) };
+    // On the title screen the mask is still 0 and the game keeps no merged pad. Writing the mask there is what
+    // the game does itself when a button is pressed (0 -> 1): its next frame builds the merged pad for whatever
+    // the mask holds. Anywhere else a mask of 0 has not been looked at: left alone.
+    if (s.mask != 1 && s.mask != mask && !(s.mask == 0 && s.title)) throw Odd{ Fmt(L"掩码是 0x%X，不是 0x1", s.mask) };
+    // What is to be left behind: the mask as it was found; when it is ours already (an earlier run could not
+    // take it back), what the game has on this screen.
+    const uint32_t rest = s.mask == mask ? MaskOfScreen(s) : s.mask;
+    if (restOut) *restOut = rest;
     if (s.mask != mask) {
         io.Say(Fmt(L"写入：掩码 0x%X -> 0x%X", s.mask, mask));
         SetMask(m, s, mask);
@@ -656,16 +754,18 @@ void SwitchOn(Io& io, int& whoOut, uint32_t& maskOut)
         throw Odd{ L"等不到可以写入的时机" };
     } catch (...) {
         // Nothing came of it: the mask goes back. (When this cannot be looked at either, that is what is thrown.)
+        // (When the game has set the mask itself meanwhile - a button was pressed on the title screen - it is
+        // no longer ours and stays.)
         const Look back = LookTwice(m);
-        if (back.on.empty() && back.mask == mask && mask != 1) {
-            SetMask(m, back, 1);
-            io.Say(L"写入：掩码恢复成 0x1");
+        if (back.on.empty() && back.mask == mask && mask != rest) {
+            SetMask(m, back, rest);
+            io.Say(Fmt(L"写入：掩码恢复成 0x%X", rest));
         }
         throw;
     }
 }
 
-void SwitchOff(Io& io)
+void SwitchOff(Io& io, int rest)
 {
     const Mem m(io);
     for (int attempt = 0; attempt < 400; attempt++) {
@@ -678,9 +778,14 @@ void SwitchOff(Io& io)
             if (!s.locked && !s.on.empty()) {
                 const int who = s.on[0];
                 const uint64_t user = s.users[who], own = s.pads[who], old = s.inputs[who];
-                if (KindOf(m, old) != Composite) throw Odd{ Fmt(L"控制器 %d 的输入来源不认识，不动它", who + 1) };
+                // (In the team selection it may be the pad of another controller of its side: that pad has its
+                // own controller as well, and is given back like a merged pad the game still has. A single pad
+                // that is nobody's any more was unplugged meanwhile: the game makes this controller's game pad
+                // anew by itself then, in its next frame.)
+                const bool lent = PadOf(s, old) >= 0, lost = !lent && KindOf(m, old) == Single;
+                if (!lent && !lost && KindOf(m, old) != Composite) throw Odd{ Fmt(L"控制器 %d 的输入来源不认识，不动它", who + 1) };
                 int32_t refs = 0, ownRefs = 0;
-                if (!m.Get(old + kRefs, refs) || !m.Get(own + kRefs, ownRefs)) {
+                if (lost || !m.Get(old + kRefs, refs) || !m.Get(own + kRefs, ownRefs)) {
                     // read again in a moment
                 } else if (refs >= 1) {
                     // the game itself (or somebody else) has the merged pad as well: only our share goes
@@ -688,7 +793,7 @@ void SwitchOff(Io& io)
                     m.Put<uint64_t>(user + kPadHid, own);
                     m.Put<int32_t>(old + kRefs, refs - 1);
                     done = who;
-                } else {
+                } else if (!lent) {
                     int32_t nowRefs = 0;
                     const bool other = s.merged && s.steady && m.Get(s.merged + kRefs, nowRefs) && nowRefs >= 1;
                     if (old != s.merged && (!s.merged || other)) {
@@ -712,13 +817,16 @@ void SwitchOff(Io& io)
     const Look s = LookTwice(m);
     if (!s.on.empty()) throw Odd{ L"没有能恢复：" + NamesOf(s.on) + L" 的输入来源还是合并手柄" };
     if (s.mask != 1 && s.mask != 0) {
+        // The mask is still the one written here: the game sets no other than 1 and 0. It goes back to what the
+        // game had - 0 when it was switched on on the title screen and no button has been pressed there since.
         // A few frames later, so that nobody reads from the merged pad any more when the game releases it.
+        const uint32_t to = rest == 0 || rest == 1 ? (uint32_t)rest : MaskOfScreen(s);
         try {
             WaitFrames(m, 4);
         } catch (const Later&) {
         }
-        SetMask(m, s, 1);
-        io.Say(L"写入：掩码恢复成 0x1");
+        SetMask(m, s, to);
+        io.Say(Fmt(L"写入：掩码恢复成 0x%X", to));
     }
 }
 
@@ -792,6 +900,7 @@ void Run(Io& io, double minutes, bool follow)
 {
     const Mem m(io);
     int on = -1;                            // the controller it is on for
+    int rest = -1;                          // ... and the mask the game had by itself then (SwitchOff); -1: not known
     bool hasSaid = false;
     std::wstring said, waited;
     const double end = io.Now() + 60 * minutes;
@@ -800,11 +909,15 @@ void Run(Io& io, double minutes, bool follow)
     bool hasSides = false;
     uint32_t sidesSince = 0;                // ... and the frame they were first seen in
     PauseButton button(io);
+    bool turns = false;                     // in the team selection a controller listens to another one's pad
+    bool hasHeld = false;                   // ... what was held on every controller's pad at the last look is known
+    uint64_t heldBefore[kControllers] = {};
+    std::wstring sharing;                   // ... and what was last said about who shares a window
 
     // Always puts everything back.
     const auto finish = [&]() {
         if (io.Gone()) return;
-        SwitchOff(io);
+        SwitchOff(io, rest);
         if (!opened.empty()) CloseRights(io, opened);
         if (button.hasAsked) button.TakeBack();
     };
@@ -846,24 +959,80 @@ void Run(Io& io, double minutes, bool follow)
                 still.insert(still.end(), more.begin(), more.end());
                 opened.swap(still);
             }
+            // The team selection: the pads of a side take turns at their side's window (see SharedWindows). Not
+            // where the menu is one controller's alone: there the merged pad does it, as everywhere.
+            const std::vector<Shared> shared = follow && on < 0 && !reason.empty() ? SharedWindows(s, io.Present()) : std::vector<Shared>();
+            if (shared.empty()) {
+                if (turns && !s.on.empty()) {
+                    SwitchOff(io, rest);
+                    io.Say(L"关闭了：选队界面没有了，或者那一方只剩一只手柄");
+                }
+                turns = hasHeld = false;
+                sharing.clear();
+            } else {
+                uint64_t held[kControllers] = {};
+                for (int i = 0; i < kControllers; i++) held[i] = s.pads[i] ? Held(m, s.pads[i]) : 0;
+                if (!hasHeld) memcpy(heldBefore, held, sizeof held);    // what is held as the screen comes up is no new press
+                std::wstring words;
+                for (const Shared& w : shared) {
+                    std::vector<int> all{ w.owner };
+                    all.insert(all.end(), w.others.begin(), w.others.end());
+                    words += (words.empty() ? L"" : L"；") + NamesOf(all) +
+                             Fmt(L" 同在%s，谁按键谁操作控制器 %d 的窗口", s.side[w.owner] == kHome ? L"主队" : L"客队", w.owner + 1);
+                    const int has = PadOf(s, s.inputs[w.owner]);        // whose pad the window listens to
+                    if (has < 0) continue;                              // nobody's own pad: left to SwitchOff
+                    bool member = false;
+                    for (int c : all) member = member || c == has;
+                    int to = member ? has : w.owner;                    // that one is no longer of the side: its own again
+                    for (int c : all)
+                        if (c != has && (held[c] & ~heldBefore[c])) {   // whoever presses something new takes over
+                            to = c;
+                            break;
+                        }
+                    if (to != has && Lend(io, m, w.owner, to, io.Present())) {
+                        turns = true;
+                        io.Say(to == w.owner ? Fmt(L"写入：控制器 %d 改回从自己的手柄取输入", w.owner + 1)
+                                             : Fmt(L"写入：控制器 %d 改从控制器 %d 的手柄取输入", w.owner + 1, to + 1));
+                    }
+                }
+                // A controller that listens to another one's pad and no longer shares its window: its own again.
+                for (int who : s.on) {
+                    bool sharesStill = false;
+                    for (const Shared& w : shared) sharesStill = sharesStill || w.owner == who;
+                    if (!sharesStill && PadOf(s, s.inputs[who]) >= 0 && Lend(io, m, who, who, io.Present()))
+                        io.Say(Fmt(L"写入：控制器 %d 改回从自己的手柄取输入", who + 1));
+                }
+                if (words != sharing) {
+                    sharing = words;
+                    io.Say(L"选队界面：" + words);
+                }
+                memcpy(heldBefore, held, sizeof held);
+                hasHeld = true;
+            }
             bool isOn = false;
             for (int i : s.on) isOn = isOn || i == on;
             if (on >= 0 && !isOn) {
                 io.Say(Fmt(L"游戏自己重建了控制器 %d 的输入（插拔了手柄？），合并没有了", on + 1));
                 on = -1;
-                if (s.mask != 1) SwitchOff(io);
+                if (s.mask != 1) SwitchOff(io, rest);
+                rest = -1;
                 leave = !follow;
             } else if (on >= 0 && (!WhyStop(s, on).empty() || s.inputs[on] != s.merged || s.mask != WantedMask(s, io.Present()))) {
                 const std::wstring why = WhyStop(s, on);
-                SwitchOff(io);              // first of all: in a match every moment counts
-                io.Say(L"关闭了：" + (why.empty() ? std::wstring(L"手柄有变化") : why));
+                // The game writes the mask in two cases only: 1 when a button is pressed on the title screen, 0
+                // where it goes back there. Either way it is left with what it wrote.
+                const bool byGame = why.empty() && s.mask <= 1;
+                SwitchOff(io, rest);        // first of all: in a match every moment counts
+                io.Say(L"关闭了：" + (!why.empty() ? why : byGame ? Fmt(L"游戏自己把掩码改成了 0x%X", s.mask) : std::wstring(L"手柄有变化")));
                 on = -1;
+                rest = -1;
                 leave = !follow;
             } else if (on < 0 && (follow || !hasSaid)) {
                 if (reason.empty()) {
                     try {
-                        uint32_t mask = 0;
-                        SwitchOn(io, on, mask);
+                        uint32_t mask = 0, found = 1;
+                        SwitchOn(io, on, mask, &found);
+                        rest = (int)found;
                         said = L"on";
                         hasSaid = true;
                         io.Say(Fmt(L"已打开：%s 都能操作控制器 %d 的菜单", NamesOf(mask).c_str(), on + 1));
@@ -886,7 +1055,7 @@ void Run(Io& io, double minutes, bool follow)
                     throw Odd{ reason };
                 }
             }
-            if (!leave) io.Nap(on >= 0 ? Io::Short : s.match && !s.pause ? Io::Watching : Io::Idle);
+            if (!leave) io.Nap(on >= 0 ? Io::Short : !shared.empty() || (s.match && !s.pause) ? Io::Watching : Io::Idle);
         }
     } catch (...) {
         finish();

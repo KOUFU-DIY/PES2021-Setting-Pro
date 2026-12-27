@@ -2,6 +2,9 @@
 //   - A menu that belongs to one controller - before a match that is controller 1, in a paused match whoever
 //     paused - takes the input of every pad: the game's input manager can put the pads of several controllers
 //     together into one "merged" pad, and the controller that has the menu is made to listen to that one.
+//     The title screen ("press any button") is such a menu too, only that the game keeps no merged pad yet.
+//   - Where each side chooses its team, the side's window belongs to its first controller. That one is made to
+//     take its input from the pad of whoever on its side presses something: the pads of a side take turns.
 //   - In the side selection every controller has a window of its own, but only one of them may confirm it or
 //     leave it: that is switched on in the windows of the others as well.
 //   - In a running match the game does not even read the pads that are on no side. Their pause button works all
@@ -62,10 +65,11 @@ struct Right {
 
 // The pieces: each can be called by itself, which is what the checks do.
 // Makes the controller that has the menu listen to every pad. who, mask: that controller, and the controllers
-// whose pads it listens to.
-void SwitchOn(Io& io, int& who, uint32_t& mask);
-// Puts that back. Fine to call in any state.
-void SwitchOff(Io& io);
+// whose pads it listens to. rest: the mask the game had by itself, which is what SwitchOff is to leave behind.
+void SwitchOn(Io& io, int& who, uint32_t& mask, uint32_t* rest = nullptr);
+// Puts that back. Fine to call in any state. rest: the game's own mask as SwitchOn found it; -1 when that is not
+// known (then it is told from the screen: 0 on the title screen, 1 everywhere else).
+void SwitchOff(Io& io, int rest = -1);
 // Lets every controller with a pad do in the side selection what the one in charge may, and takes that back.
 std::vector<Right> OpenRights(Io& io);
 void CloseRights(Io& io, const std::vector<Right>& changed);
