@@ -423,7 +423,14 @@ std::wstring WhyNot(const Look& s)
     // game, 2026-12-24). The game plan (1) and the kinds nobody has looked at are left alone.
     if (s.match && s.pauseKind != 0 && s.pauseKind != 2) return Fmt(L"不是普通的暂停（方式 %d）", s.pauseKind);
     if (s.match && s.sides[have[0]].there) return L"选边界面开着";
-    if (s.match && s.pauser != have[0]) return Fmt(L"暂停的是控制器 %d，菜单却在%s", s.pauser + 1, NamesOf(have).c_str());
+    // Whose the pause menu is: the game builds it for the controller of its mask's lowest bit - controller 1 -
+    // and hands it on to whoever paused only when that controller has a pad at that moment (exe+0x4DAA40). It
+    // builds the menu anew every time the side selection is left. So after the pad of whoever paused was moved to
+    // another controller with the side selection open, the menu is controller 1's while the record goes on naming
+    // the other one - and stays that way, also when the pad is moved back (seen in the running game, 2026-12-24
+    // and 2026-12-28: every pad but controller 1's was locked out). Any other pair is not the game's doing.
+    if (s.match && s.pauser != have[0] && have[0] != 0)
+        return Fmt(L"暂停的是控制器 %d，菜单却在%s", s.pauser + 1, NamesOf(have).c_str());
     return L"";
 }
 
@@ -486,8 +493,11 @@ void SetMask(const Mem& m, const Look& s, uint32_t mask)
 // something. A game pad tells what is newly pressed from what itself read the frame before (exe+0x1B563A0), not
 // from the pad it reads: the button that is held at the moment of the change counts as pressed in the next frame.
 
-// A side's window: the controller it belongs to, and the others of that side with a pad. (During a match the game
-// plan is the window of whoever opened it, and a moment later his pad plays again: that is left alone.)
+// A side's window: the controller it belongs to, and the others of that side with a pad.
+// In a match the game plan that is opened from the pause menu is the same thing - a window for each side, in the
+// name of its first controller (seen in the running game, 2026-12-28) - and is shared the same way; it is given
+// back the moment those windows go, before anybody plays again. A match that was paused in another way (the game
+// plan opened directly is a pause of kind 1) has not been looked at and is left alone.
 struct Shared {
     int owner = 0;
     std::vector<int> others;
@@ -496,9 +506,11 @@ struct Shared {
 std::vector<Shared> SharedWindows(const Look& s, uint32_t present)
 {
     std::vector<Shared> out;
-    if (s.match) return out;
+    const bool paused = s.match && s.pause && s.pauseKind == 0;
+    if (s.match && !paused) return out;
     for (int i = 0; i < kControllers; i++) {
         if (!s.ofSide[i] || !s.focus[i] || !s.users[i] || !s.pads[i] || (s.side[i] != kHome && s.side[i] != kAway)) continue;
+        if (paused && s.ofSide[i] != kPlan) continue;
         Shared w;
         w.owner = i;
         for (int j = 0; j < kControllers; j++)

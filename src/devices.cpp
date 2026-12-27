@@ -277,6 +277,12 @@ bool PadAsleep(const std::wstring& hidPath)
 // light background; the game's own table was not found. The game has them fixed, so they are fixed here.
 const uint32_t kCursorColours[8] = { 0x27C2D4, 0xE84D78, 0xDBCB48, 0x55D817, 0xF5910C, 0xC47BE8, 0x7B7D87, 0xD9C499 };
 
+// The same eight for the light bar of a PS5 pad. A light is not a screen: sent the numbers above, the bar shows
+// colours that are off - paler, and of another shade. These are the numbers that make the bar look like the cursors
+// on the screen, set by eye on a DualSense by the user, one after the other through the "own colour" choice
+// (2026-12-28). Controller 6's was not among them and is the screen's still.
+const uint32_t kCursorLights[8] = { 0x0060C0, 0xC00000, 0xC0C000, 0x00C000, 0xC06000, 0xC47BE8, 0xC0C0C0, 0xC08080 };
+
 bool Config::Quiet(const std::wstring& key) const
 {
     for (const std::wstring& k : quietPads)

@@ -167,7 +167,7 @@ void Show(Seat& s, int c, const RumbleBridge::Look& look, const LiveGame::Player
     uint32_t colour = 0;
     const wchar_t* why = L"关";
     if (look.lightbar == Config::BarCursor) {
-        colour = kCursorColours[c];
+        colour = kCursorLights[c];
         why = L"光标颜色";
     } else if (look.lightbar == Config::BarOwn) {
         colour = look.lightColour;

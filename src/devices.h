@@ -132,7 +132,7 @@ struct Config {
 
     // What a PS5 pad shows while it sits on a controller of the running game ("[Pads]").
     // The light bar ("Light=cursor|kit|radar|own|off"): the colour of the controller's cursor in the game
-    // (kCursorColours); of the kit of the team it plays for; of that team on the radar; one colour of the user's
+    // (kCursorLights); of the kit of the team it plays for; of that team on the radar; one colour of the user's
     // choosing; dark.
     enum Lightbar { BarCursor, BarKit, BarRadar, BarOwn, BarOff, BarCount };
     Lightbar lightbar = BarCursor;
@@ -154,9 +154,11 @@ struct Config {
     void Save() const;
     bool Ignored(uint16_t vid, uint16_t pid) const;
 };
-// The colour of each controller's cursor in the game, 1..8, 0xRRGGBB: what the light bar of a PS5 pad shows by
-// default, and what this program draws the controllers' numbers on.
+// The colour of each controller's cursor in the game, 1..8, 0xRRGGBB, as it is on the screen: what this program
+// draws the controllers' numbers on.
 extern const uint32_t kCursorColours[8];
+// The same eight as a PS5 pad's light bar has to be sent them to look like that (what it shows by default).
+extern const uint32_t kCursorLights[8];
 
 class PadInput {
 public:

@@ -1788,7 +1788,10 @@ LiveGame::PauseFound LiveGame::LookAtPause(PauseLook& look, std::wstring& why) c
         return PauseOdd;
     }
     if (look.by != u) {
-        why = Fmt(L"暂停记录里是控制器 %d，暂停菜单在控制器 %d 名下", look.by + 1, u + 1);
+        // (With the menu in controller 1's name this is the game's own doing: whoever paused had no pad when the
+        // menu was built - unlock.cpp, WhyNot. Nothing is to be handed over then.)
+        why = Fmt(u == 0 ? L"暂停记录里是控制器 %d，暂停菜单在控制器 %d 名下（按暂停的控制器当时没有手柄，游戏把菜单留给了控制器 1，不用交）"
+                         : L"暂停记录里是控制器 %d，暂停菜单在控制器 %d 名下", look.by + 1, u + 1);
         return PauseOdd;
     }
     uint64_t input = 0, range[2] = {};
