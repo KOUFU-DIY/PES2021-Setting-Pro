@@ -1302,7 +1302,7 @@ void PaintMain(HDC dc)
             c.Text(paused ? L"暂停中" : L"有输入", stateX, r.y, stateEnd - stateX, r.h, paused ? t.warn : t.liveText);
         } else if (on) {
             mark(4, t.sub, false);
-            c.Text(paused ? L"暂停中" : label.ignored ? L"已连接（虚拟）" : L"已连接", stateX, r.y, stateEnd - stateX, r.h, paused ? t.warn : t.sub);
+            c.Text(paused ? L"暂停中" : label.ignored ? L"已连接（忽略）" : L"已连接", stateX, r.y, stateEnd - stateX, r.h, paused ? t.warn : t.sub);
         } else {
             mark(3.6f, t.mute, true);
             c.Text(paused ? L"暂停中 · 已断开" : L"已断开，位置保留", stateX, r.y, stateEnd - stateX, r.h, paused ? t.warn : t.mute);

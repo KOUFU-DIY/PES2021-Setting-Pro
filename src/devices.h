@@ -53,7 +53,7 @@ struct PadDevice {
     bool triggerMotors = false; // ... and motors in its triggers as well (Xbox One and later)
     PadBattery battery;         // as it was last read (PadInput::ReadBatteries)
     uint16_t firmware = 0;      // a PS5 pad on a cable: its "update version", 0x0630 for 6.30; 0 when not known
-    bool ignored = false;       // on the ignore list (e.g. the old tool's virtual pads)
+    bool ignored = false;       // on the ignore list of the settings ("Ignore=")
     bool active = false;        // some control is away from rest right now
     unsigned presses = 0;       // counts idle -> active transitions
 };

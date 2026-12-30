@@ -280,8 +280,9 @@ const uint32_t kCursorColours[8] = { 0x27C2D4, 0xE84D78, 0xDBCB48, 0x55D817, 0xF
 // The same eight for the light bar of a PS5 pad. A light is not a screen: sent the numbers above, the bar shows
 // colours that are off - paler, and of another shade. These are the numbers that make the bar look like the cursors
 // on the screen, set by eye on a DualSense by the user, one after the other through the "own colour" choice
-// (2026-12-28). Controller 6's was not among them and is the screen's still.
-const uint32_t kCursorLights[8] = { 0x0060C0, 0xC00000, 0xC0C000, 0x00C000, 0xC06000, 0xC47BE8, 0xC0C0C0, 0xC08080 };
+// (2026-12-28; controller 8's once more on 2026-12-30). Controller 6's was not among them and is the screen's
+// still.
+const uint32_t kCursorLights[8] = { 0x0060C0, 0xC00000, 0xC0C000, 0x00C000, 0xC06000, 0xC47BE8, 0xC0C0C0, 0xB2B264 };
 
 bool Config::Quiet(const std::wstring& key) const
 {
@@ -322,9 +323,14 @@ void Config::Load()
     pauseHandover = GetPrivateProfileIntW(L"Options", L"PauseHandover", 1, path.c_str()) != 0;
     gameFolder = IniGet(path, L"Game", L"Folder");
 
-    // "vid:pid" pairs in hex separated by blanks or commas; "*" matches any pid.
-    // 5045 is the vendor id of the virtual pads created by the older PES 2021 Setting Pro tool.
-    std::wstring text = IniGet(path, L"Options", L"Ignore", L"5045:*");
+    // "vid:pid" pairs in hex separated by blanks or commas; "*" matches any pid. Nothing is ignored unless the
+    // file says so.
+    // Up to 2.4.4 one vendor's pads (5045) were ignored without being asked, and every file those versions saved
+    // says "Ignore=5045:*" whether its owner wanted that or not. That entry is left out when such a file is
+    // read: one without "Version=", which names the version that saved the file and is written since 2.4.5.
+    // Whoever writes the entry into a later file means it.
+    const bool fromBefore = IniGet(path, L"Options", L"Version").empty();
+    std::wstring text = IniGet(path, L"Options", L"Ignore");
     ignore.clear();
     const wchar_t* p = text.c_str();
     while (*p) {
@@ -344,6 +350,7 @@ void Config::Load()
                 p = end;
             }
         }
+        if (fromBefore && vid == 0x5045 && pid == 0xFFFF) continue;
         ignore.emplace_back((uint16_t)vid, (uint16_t)pid);
     }
 
@@ -402,6 +409,7 @@ void Config::Save() const
         text += e.second == 0xFFFF ? Fmt(L"%04X:*", e.first) : Fmt(L"%04X:%04X", e.first, e.second);
     }
     WritePrivateProfileStringW(L"Options", L"Ignore", text.c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Options", L"Version", APP_VERSION, path.c_str());      // (see where "Ignore=" is read)
 
     std::wstring quiet;
     for (const std::wstring& key : quietPads) quiet += (quiet.empty() ? L"" : L"|") + key;

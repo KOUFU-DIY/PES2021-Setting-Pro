@@ -99,8 +99,8 @@ void PrintSlots(const SettingsData& s, const std::vector<PadDevice>& attached, c
             continue;
         }
         PadLabel label = DescribePad(g, attached, roster, cfg);
-        const wchar_t* state = label.attached ? (label.ignored ? L"已连接·虚拟手柄" : L"已连接")
-                             : label.ignored ? L"未连接·虚拟手柄"
+        const wchar_t* state = label.attached ? (label.ignored ? L"已连接·已忽略" : L"已连接")
+                             : label.ignored ? L"未连接·已忽略"
                              : label.known ? L"未连接·预登记" : L"未连接·未知设备";
         Out(Fmt(L"  控制器 %d  %-40s [%s]  %04X:%04X  %s", n, label.name.c_str(), state, label.vid, label.pid, GuidStr(g).c_str()));
     }

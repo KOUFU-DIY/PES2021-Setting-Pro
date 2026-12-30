@@ -4,8 +4,9 @@
 //     together into one "merged" pad, and the controller that has the menu is made to listen to that one.
 //     The title screen ("press any button") is such a menu too, only that the game keeps no merged pad yet.
 //   - Where each side chooses its team, and where it sets up its game plan - before a match, and from the pause
-//     menu of one - the side's window belongs to its first controller. That one is made to take its input from
-//     the pad of whoever on its side presses something: the pads of a side take turns.
+//     menu of one - the side's window belongs to its first controller, and so does every page, list and box the
+//     game plan opens. That one is made to take its input from the pad of whoever on its side presses
+//     something: the pads of a side take turns.
 //   - In the side selection every controller has a window of its own, but only one of them may confirm it or
 //     leave it: that is switched on in the windows of the others as well.
 //   - In a running match the game does not even read the pads that are on no side. Their pause button works all

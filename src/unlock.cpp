@@ -30,7 +30,13 @@ const uint64_t kWinLists = 0x08, kWinList = 0x18, kWinEntry = 0x10, kWinFocus = 
 const uint64_t kVtSide = 0x2715608;         // menu::SideSelectEach: a controller's window in the side selection
 const uint64_t kVtTitle = 0x2668880;        // menu::TitleStart: the title screen, "press any button"
 const uint64_t kVtTeam = 0x271C8C8;         // menu::TeamSelectCommon: the window in which a side chooses its team
-const uint64_t kVtPlan = 0x261A968;         // matchPlan::MainMenu: the window in which a side sets up its game plan
+// The windows in which a side sets up its game plan. The one it starts with is matchPlan::MainMenu (exe+0x261A968);
+// what that opens - the tactics, the lists of players, the boxes that ask - are windows of their own that take its
+// place in the controller's list (matchPlan::TacticsPlan seen there, 2026-12-30). They are the 55 window classes
+// of namespace matchPlan, and their vtables stand in one block of the exe with nothing else in between (every
+// vtable from the first to the last named by its RTTI in the running game, 2026-12-30): matchPlan::Manager's is
+// the first, matchPlan::TacticsTeamTacticsDescription's the last.
+const uint64_t kVtPlanFirst = 0x26182F8, kVtPlanLast = 0x262F288;
 const uint8_t kTeam = 1, kPlan = 2;         // (which of the two a side's window is)
 const uint64_t kRvaGlobal = 0x3705E10, kGlobalSystem = 0x50;    // the way to the system data (as in live.cpp) ...
 const uint64_t kSysSides = 0x3F308 + 0x2D;  // ... and in it the side of each controller, as last confirmed
@@ -253,7 +259,7 @@ Look LookAt(const Mem& m)
             s.windows[i].push_back(window);
             if (window && vtable == base + kVtSide) s.sides[i] = SideWindow(m, window, i);
             if (window && vtable == base + kVtTeam) s.ofSide[i] = kTeam;
-            if (window && vtable == base + kVtPlan) s.ofSide[i] = kPlan;
+            if (window && vtable >= base + kVtPlanFirst && vtable <= base + kVtPlanLast) s.ofSide[i] = kPlan;
         }
         const uint64_t focus = At<uint64_t>(lists, kWinFocus + 16 * i);
         s.focus[i] = focus && m.U64(focus) == base + kVtFooter ? 0 : focus;
@@ -496,12 +502,22 @@ void SetMask(const Mem& m, const Look& s, uint32_t mask)
 // A side's window: the controller it belongs to, and the others of that side with a pad.
 // In a match the game plan that is opened from the pause menu is the same thing - a window for each side, in the
 // name of its first controller (seen in the running game, 2026-12-28) - and is shared the same way; it is given
-// back the moment those windows go, before anybody plays again. A match that was paused in another way (the game
-// plan opened directly is a pause of kind 1) has not been looked at and is left alone.
+// back when those windows go (a moment later: see Between), and at once when the pause ends, before anybody plays
+// again. A match that was paused in another way (the game plan opened directly is a pause of kind 1) has not
+// been looked at and is left alone.
 struct Shared {
     int owner = 0;
     std::vector<int> others;
 };
+
+// The others of controller i's side that can take a turn at its window: a pad, and no window of their own.
+std::vector<int> OthersOf(const Look& s, int i, uint32_t present)
+{
+    std::vector<int> out;
+    for (int j = 0; j < kControllers; j++)
+        if (j != i && s.pads[j] && (present >> j & 1) && s.side[j] == s.side[i] && s.windows[j].empty() && !s.focus[j]) out.push_back(j);
+    return out;
+}
 
 std::vector<Shared> SharedWindows(const Look& s, uint32_t present)
 {
@@ -513,11 +529,24 @@ std::vector<Shared> SharedWindows(const Look& s, uint32_t present)
         if (paused && s.ofSide[i] != kPlan) continue;
         Shared w;
         w.owner = i;
-        for (int j = 0; j < kControllers; j++)
-            if (j != i && s.pads[j] && (present >> j & 1) && s.side[j] == s.side[i] && s.windows[j].empty() && !s.focus[j]) w.others.push_back(j);
+        w.others = OthersOf(s, i, present);
         if (!w.others.empty()) out.push_back(w);
     }
     return out;
+}
+
+// A controller whose window was shared a moment ago has none now, and nothing else has changed: its side is
+// between two pages. The pages of the game plan take each other's place in the controller's list, and the one
+// that goes and the one that comes are a frame or two apart (seen in the running game, 2026-12-30: at every one
+// of 18 changes of page the window was gone at one look and there again at the next, 50 ms later).
+const uint32_t kBetween = 10;       // frames a side may be without a window before that counts as the end
+
+bool Between(const Look& s, int i, uint32_t present)
+{
+    if (s.match && !(s.pause && s.pauseKind == 0)) return false;
+    if (!s.users[i] || !s.pads[i] || (s.side[i] != kHome && s.side[i] != kAway)) return false;
+    if (!s.windows[i].empty() && s.focus[i]) return false;         // something else has its place
+    return !OthersOf(s, i, present).empty();
 }
 
 // The controller whose own pad this is; -1: nobody's.
@@ -930,6 +959,9 @@ void Run(Io& io, double minutes, bool follow)
     bool hasHeld = false;                   // ... what was held on every controller's pad at the last look is known
     uint64_t heldBefore[kControllers] = {};
     std::wstring sharing;                   // ... and what was last said about who shares a window
+    bool wasShared[kControllers] = {};      // ... whose window was shared at the last look (or is between two pages),
+    uint32_t sharedAt[kControllers] = {};   //     the frame it was last seen shared in,
+    double sharedWhen[kControllers] = {};   //     and the time by the clock
 
     // Always puts everything back.
     const auto finish = [&]() {
@@ -980,7 +1012,28 @@ void Run(Io& io, double minutes, bool follow)
             // window (see SharedWindows). Not where the menu is one controller's alone: there the merged pad
             // does it, as everywhere.
             const std::vector<Shared> shared = follow && on < 0 && !reason.empty() ? SharedWindows(s, io.Present()) : std::vector<Shared>();
-            if (shared.empty()) {
+            // A side that is between two pages of the game plan (see Between) is left as it is for that moment:
+            // what its controller listens to is not given back, nothing is said, and the merged pad is not
+            // started for whoever happens to be the only one with a menu just then. For kBetween frames, and
+            // never longer than a second by the clock.
+            bool between[kControllers] = {}, waiting = false;
+            for (int i = 0; i < kControllers; i++) {
+                bool is = false;
+                for (const Shared& w : shared) is = is || w.owner == i;
+                if (is) {
+                    wasShared[i] = true;
+                    sharedAt[i] = s.frame;
+                    sharedWhen[i] = io.Now();
+                } else if (wasShared[i]) {
+                    between[i] = follow && on < 0 && (uint32_t)(s.frame - sharedAt[i]) < kBetween && io.Now() - sharedWhen[i] < 1.0 &&
+                                 Between(s, i, io.Present());
+                    wasShared[i] = between[i];
+                    waiting = waiting || between[i];
+                }
+            }
+            if (shared.empty() && waiting) {
+                // (What was held at the last look stays what it was: a press made meanwhile counts as new.)
+            } else if (shared.empty()) {
                 if (turns && !s.on.empty()) {
                     SwitchOff(io, rest);
                     io.Say(L"关闭了：各方自己的窗口没有了，或者那一方只剩一只手柄");
@@ -1017,13 +1070,13 @@ void Run(Io& io, double minutes, bool follow)
                 }
                 // A controller that listens to another one's pad and no longer shares its window: its own again.
                 for (int who : s.on) {
-                    bool sharesStill = false;
+                    bool sharesStill = between[who];
                     for (const Shared& w : shared) sharesStill = sharesStill || w.owner == who;
                     if (!sharesStill && PadOf(s, s.inputs[who]) >= 0 && Lend(io, m, who, who, io.Present()))
                         io.Say(Fmt(L"写入：控制器 %d 改回从自己的手柄取输入", who + 1));
                 }
                 words = (plan ? L"阵型界面：" : L"选队界面：") + words;
-                if (words != sharing) {
+                if (!waiting && words != sharing) {      // (a side between two pages is still one of them)
                     sharing = words;
                     io.Say(words);
                 }
@@ -1049,7 +1102,9 @@ void Run(Io& io, double minutes, bool follow)
                 rest = -1;
                 leave = !follow;
             } else if (on < 0 && (follow || !hasSaid)) {
-                if (reason.empty()) {
+                if (waiting) {
+                    // (a page of the game plan is on its way: whose menu this is will be clear in a moment)
+                } else if (reason.empty()) {
                     try {
                         uint32_t mask = 0, found = 1;
                         SwitchOn(io, on, mask, &found);
@@ -1076,7 +1131,7 @@ void Run(Io& io, double minutes, bool follow)
                     throw Odd{ reason };
                 }
             }
-            if (!leave) io.Nap(on >= 0 ? Io::Short : !shared.empty() || (s.match && !s.pause) ? Io::Watching : Io::Idle);
+            if (!leave) io.Nap(on >= 0 ? Io::Short : !shared.empty() || waiting || (s.match && !s.pause) ? Io::Watching : Io::Idle);
         }
     } catch (...) {
         finish();
