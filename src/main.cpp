@@ -308,6 +308,7 @@ int RunCli(HINSTANCE inst, const Cli& cli)
         if (cli.command == L"status") {
             Out(live.Diagnostics(cli.deep));
             if (loaded == LoadResult::Ok) Out(DiagGameDevices(live, held, cur));
+            Out(DiagCoop(live));
         }
         roster.Save();
         return loaded == LoadResult::Ok ? 0 : 1;

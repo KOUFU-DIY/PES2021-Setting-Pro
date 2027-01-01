@@ -14,6 +14,8 @@ std::wstring DiagRegistry(const std::vector<PadDevice>& attached, const Settings
 std::wstring DiagXInput();
 // Compares the pads the tool sees with the devices the game holds.
 std::wstring DiagGameDevices(LiveGame& live, const std::vector<PadDevice>& attached, const SettingsData& s);
+// What the six bytes of the game's code that co-op mode's settings change hold now (coop.h). Empty without a game.
+std::wstring DiagCoop(LiveGame& live);
 
 // All of the above plus the game's own structures.
 std::wstring DiagFull(const std::wstring& settingsPath, bool settingsOk, const SettingsData& s, const std::vector<PadDevice>& attached,

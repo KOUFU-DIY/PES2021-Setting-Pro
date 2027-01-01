@@ -149,6 +149,12 @@ struct Config {
     // controller, confirm or leave the side selection, pause a match while being on no side ("Unlock=0|1"; the
     // doing is in unlock.h). On unless switched off.
     bool unlock = true;
+    // Co-op mode, "[Coop]" (the doing is in coop.h, which changes the running game's code): how many computer
+    // partners a side with exactly one human gets ("Partners=2|1|0"); whether the cursor goes to the receiver of
+    // a pass at once, as in an ordinary match ("FriendlyCursor=0|1"); whether a side may have more than three
+    // players ("NoLimit=0|1"). The game's own - 2, 0, 0 - unless changed, and then nothing is touched.
+    int coopPartners = 2;
+    bool coopFriendly = false, coopNoLimit = false;
 
     void Load();
     void Save() const;

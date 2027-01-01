@@ -1,4 +1,5 @@
 #include "diag.h"
+#include "coop.h"
 #include "forward.h"
 #include "mapping.h"
 #include "rumble.h"
@@ -106,6 +107,8 @@ std::wstring DiagEnvironment(const std::wstring& settingsPath, const Config& cfg
     out += Fmt(L"选项: 1号控制器留空=%d 自动应用=%d 震动=%s（扳机 %d%%） 忽略=%s\r\n", (int)cfg.keyboardFirst, (int)cfg.live,
         cfg.vibration == Config::VibrationOff ? L"不震动" : cfg.vibration == Config::VibrationStrong ? L"加强" : L"原版",
         cfg.triggerPercent, ignore.c_str());
+    out += Fmt(L"合作模式的设置: 计算机搭档=%d 光标切换=%s 每方人数=%s\r\n", cfg.coopPartners, cfg.coopFriendly ? L"同友谊赛" : L"原版",
+        cfg.coopNoLimit ? L"不限" : L"最多 3 人");
     return out;
 }
 
@@ -149,7 +152,7 @@ std::wstring DiagDevices(const std::vector<PadDevice>& attached)
         } else if (d.playStation) {
             // (What the forwarding would find is only read: neither the pad nor the game is touched.)
             out += d.link == PadLink::Bluetooth
-                       ? L"    震动=蓝牙连接的 PS5 手柄：「蓝牙完整功能」开着才震动、亮灯（「手柄」窗口的「PS 手柄」页）。现在查到：" + forward::Check(d.path) + L"\r\n"
+                       ? L"    震动=蓝牙连接的 PS5 手柄：「蓝牙完整功能」开着才震动、亮灯（「高级设置」窗口的「PS 手柄」页）。现在查到：" + forward::Check(d.path) + L"\r\n"
                        : std::wstring(L"    震动=PS5 手柄（数据线）：本工具直接给它发震动和灯光\r\n");
         } else {
             out += L"    震动接口=无（不是 Xbox 类手柄，也不是 PS5 手柄，本工具不能让它震动）\r\n";
@@ -266,6 +269,16 @@ std::wstring DiagGameDevices(LiveGame& live, const std::vector<PadDevice>& attac
     return out;
 }
 
+// The six bytes of the game's code that co-op mode's settings change (coop.h), as they are now. Only reads.
+std::wstring DiagCoop(LiveGame& live)
+{
+    if (live.Open() != LiveGame::Ready) return L"";
+    std::wstring out = L"合作模式改的六处代码:\r\n";
+    coop::GameCode code(live.Process(), live.Base());
+    for (const std::wstring& line : coop::Describe(code)) out += L"    " + line + L"\r\n";
+    return out;
+}
+
 std::wstring DiagFull(const std::wstring& settingsPath, bool settingsOk, const SettingsData& s, const std::vector<PadDevice>& attached,
                       const Roster& roster, const Config& cfg, LiveGame& live)
 {
@@ -278,5 +291,6 @@ std::wstring DiagFull(const std::wstring& settingsPath, bool settingsOk, const S
     out += L"---- XInput ----\r\n" + DiagXInput();
     out += L"---- 游戏 ----\r\n" + live.Diagnostics(false);
     out += DiagGameDevices(live, attached, s);
+    out += DiagCoop(live);
     return out;
 }

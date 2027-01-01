@@ -1,5 +1,5 @@
-// The "pads" window. Drawn by the program itself like the others (draw.h), in the frame of the system settings
-// window: tabs, cards, a line about what just happened, a line that explains.
+// The "advanced settings" window. Drawn by the program itself like the others (draw.h), in the frame of the
+// system settings window: tabs, cards, a line about what just happened, a line that explains.
 #include "padwin.h"
 #include "log.h"
 #include "sound.h"
@@ -17,7 +17,7 @@ struct Rc {
 };
 
 // layout, at 96 dpi
-const float kW = 480, kH = 540;
+const float kW = 480, kH = 572;             // as high as the highest of the other windows (the players')
 const float kRow = 44;                          // a row of a form
 const float kCardX = 12, kCardW = kW - 24;
 const float kLeft = 26, kRight = kW - 26;
@@ -31,16 +31,19 @@ enum {
     P_BAR = 30,             // + Config::Lightbar
     P_LEDS = 40,            // + Config::Leds
     P_BRIGHT = 50,          // + 0 bright, 1 medium, 2 dim
+    P_PARTNERS = 60,        // + the number of computer partners: 0, 1, 2
+    P_CURSOR = 70,          // + 0 as co-op has it, 1 as in an ordinary match
+    P_LIMIT = 80,           // + 0 three a side at most, 1 no limit
     P_QUIET = 100,          // + the pad's place in the list: the switch of its vibration
     P_SHAKE = 200,          // + the same: a short shake
 };
-enum Page { PageInfo, PageVibration, PagePlayStation, PageCount };
+enum Page { PageVibration, PagePlayStation, PageUnlock, PageCoop, PageCount };
 
 struct Win {
     PadsHost host;
     HWND hwnd = nullptr;
     int dpi = 96;
-    int page = PageInfo;
+    int page = PageVibration;
     std::vector<PadRow> rows;           // the pads, as they were last asked for
 
     struct Hit {
@@ -56,6 +59,7 @@ struct Win {
     SoundTaken sound;                   // what a pad has taken of the computer's sound
     Rc soundBox = {};                   // where the button for giving it back is: its lists open below
     unsigned looks = 0;                 // counts the looks at the pads: the sound is looked at every so many
+    CoopNote coop;                      // how co-op mode's changes stand in the game, as the main window last said
 };
 Win w;      // there is one such window at most; w.hwnd says whether it is open
 
@@ -76,8 +80,9 @@ void Say(const std::wstring& text, bool warn = false)
 // An option was changed: the main window saves it and acts on it.
 void Changed(const std::wstring& what)
 {
-    Log(L"手柄窗口: %s", what.c_str());
+    Log(L"高级设置窗口: %s", what.c_str());
     if (w.host.changed) w.host.changed();
+    if (w.host.coop) w.coop = w.host.coop();
     Say(L"已改：" + what + L"。");
 }
 
@@ -118,6 +123,11 @@ void Refresh()
     if (!same) {
         w.rows.swap(rows);
         Redraw();
+    }
+    const CoopNote coop = w.host.coop ? w.host.coop() : CoopNote();
+    if (coop.text != w.coop.text || coop.trouble != w.coop.trouble) {
+        w.coop = coop;
+        if (w.page == PageCoop) Redraw();
     }
     if (w.looks++ % 4 != 0) return;
     // Only a PS5 pad on a cable is a sound card: without one there is nothing to ask Windows about.
@@ -259,6 +269,18 @@ void Activate(int id)
     } else if (id == P_UNLOCK) {
         cfg.unlock = !cfg.unlock;
         Changed(cfg.unlock ? L"权限解锁 = 开" : L"权限解锁 = 关");
+    } else if (id >= P_PARTNERS && id < P_PARTNERS + 3) {
+        if (cfg.coopPartners == id - P_PARTNERS) return;
+        cfg.coopPartners = id - P_PARTNERS;
+        Changed(Fmt(L"合作模式的计算机搭档 = %d 个", cfg.coopPartners));
+    } else if (id >= P_CURSOR && id < P_CURSOR + 2) {
+        if (cfg.coopFriendly == (id == P_CURSOR + 1)) return;
+        cfg.coopFriendly = id == P_CURSOR + 1;
+        Changed(cfg.coopFriendly ? L"合作模式的光标切换 = 同友谊赛" : L"合作模式的光标切换 = 原版");
+    } else if (id >= P_LIMIT && id < P_LIMIT + 2) {
+        if (cfg.coopNoLimit == (id == P_LIMIT + 1)) return;
+        cfg.coopNoLimit = id == P_LIMIT + 1;
+        Changed(cfg.coopNoLimit ? L"合作模式的每方人数 = 不限" : L"合作模式的每方人数 = 最多 3 人");
     } else if (id >= P_QUIET && id < P_QUIET + 100) {
         const size_t i = (size_t)(id - P_QUIET);
         if (i >= w.rows.size() || w.rows[i].key.empty()) return;
@@ -268,7 +290,7 @@ void Activate(int id)
     } else if (id >= P_SHAKE && id < P_SHAKE + 100) {
         const size_t i = (size_t)(id - P_SHAKE);
         if (i >= w.rows.size()) return;
-        Log(L"手柄窗口: 试一下 %s", w.rows[i].name.c_str());
+        Log(L"高级设置窗口: 试一下 %s", w.rows[i].name.c_str());
         if (w.host.shake) w.host.shake(w.rows[i].path);
         Say(L"「" + w.rows[i].name + L"」震了一下。没有感觉到的话，它不是你手里这只。");
     }
@@ -371,38 +393,27 @@ void DrawName(Canvas& c, const PadRow& p, float x, float y, float width, bool bo
     if (*link) DrawPadTag(c, x + name, y + 10, link, p.link == PadLink::Bluetooth ? t.text : t.sub);
 }
 
-// The switch that lets every pad do what the game lets one controller do alone (unlock.h), in a card of its own
-// below the pads.
-void DrawUnlock(Canvas& c, float top)
-{
-    const Theme& t = c.t;
-    DrawCard(c, top, 52);
-    c.Text(L"权限解锁", kLeft, top + 7, 250, 20, t.text);
-    c.Text(L"所有手柄都能操作菜单和选边；没选边的手柄也能暂停", kLeft, top + 27, 340, 17, t.mute, Canvas::Left, false, 8);
-    DrawSwitch(c, kRight - 36, top + 16, P_UNLOCK, Cfg().unlock);
-}
-
-// Every connected pad in a row: what it is and how it is connected, its battery, a short shake that tells it from
-// the others, and the switch of its vibration.
-void DrawPads(Canvas& c)
+// Every connected pad in a row, from `top` down: what it is and how it is connected, its battery, a short shake
+// that tells it from the others, and the switch of its vibration.
+void DrawPads(Canvas& c, float top)
 {
     const Theme& t = c.t;
     const Config& cfg = Cfg();
     const size_t count = w.rows.size();
     if (!count) {
-        DrawCard(c, kPageTop, 2 * kRow);
-        c.Text(L"没有连接手柄。", kLeft, kPageTop, kRight - kLeft, 2 * kRow, t.sub);
-        DrawUnlock(c, kPageTop + 2 * kRow + 10);
+        DrawCard(c, top, 2 * kRow);
+        c.Text(L"没有连接手柄。", kLeft, top, kRight - kLeft, 2 * kRow, t.sub);
         return;
     }
-    // Eight pads have to fit: the rows are lower from the seventh on.
-    const float rowH = count <= 6 ? 52.0f : 44.0f;
+    // Eight pads have to fit above the lines at the bottom: the more there are, the lower the rows.
+    const float room = kH - 76 - top;
+    const float rowH = std::max(38.0f, std::min(52.0f, (float)(int)(room / count)));     // (38: two lines of text)
     // From the right: the switch of the pad's vibration, the button that shakes it, its battery.
     const float switchX = kRight - 36, buttonX = switchX - 12 - 62, batteryRight = buttonX - 12;
-    DrawCard(c, kPageTop, rowH * count);
+    DrawCard(c, top, rowH * count);
     for (size_t i = 0; i < count; i++) {
         const PadRow& p = w.rows[i];
-        const float y = kPageTop + i * rowH, top = y + (rowH - 38) / 2;     // two lines: 20 and 17 high
+        const float y = top + i * rowH, first = y + (rowH - 38) / 2;       // two lines: 20 and 17 high
         if (i > 0) DrawLine(c, y);
         DrawBadge(c, 26, y + (rowH - 26) / 2, 26, p.seat);
 
@@ -416,7 +427,7 @@ void DrawPads(Canvas& c)
         }
         // The name and the line below it end where the battery begins.
         const float end = DrawPadBattery(c, batteryRight, y + rowH / 2, p.battery) - 6;
-        DrawName(c, p, 64, top, end - 64, true);
+        DrawName(c, p, 64, first, end - 64, true);
 
         // What it is - and what is in the way, when it does not shake.
         std::wstring line = Fmt(L"%04X:%04X", p.vid, p.pid);
@@ -424,15 +435,14 @@ void DrawPads(Canvas& c)
         else if (OnRadio(p) && !p.radioNote.empty()) line += L" · " + p.radioNote;
         else if (!p.xbox && !p.playStation) line += L" · 不能震动";
         else if (p.firmware) line += Fmt(L" · 固件 %02X.%02X", p.firmware >> 8, p.firmware & 0xFF);
-        c.Text(line, 64, top + 21, end - 64, 17, OnRadio(p) && p.radioTrouble ? t.warn : t.mute, Canvas::Left, false, 8);
+        c.Text(line, 64, first + 21, end - 64, 17, OnRadio(p) && p.radioTrouble ? t.warn : t.mute, Canvas::Left, false, 8);
     }
-    if (count <= 6)
-        c.Text(L"号码的底色是这个控制器在游戏里的光标颜色；开关管这只手柄震不震。", 14, kPageTop + rowH * count + 8, kW - 28, 20, t.mute, Canvas::Left, false,
-            8.5f);
-    DrawUnlock(c, kPageTop + rowH * count + (count <= 6 ? 36.0f : 10.0f));
+    if (top + rowH * count + 28 <= kH - 76)
+        c.Text(L"号码的底色是这个控制器在游戏里的光标颜色；开关管这只手柄震不震。", 14, top + rowH * count + 8, kW - 28, 20, t.mute, Canvas::Left, false, 8.5f);
 }
 
-// How the pads shake: how hard, and whose vibration a pad gets besides its own.
+// The vibration: how hard, and whose vibration a pad gets besides its own - and below that every pad with its
+// own switch.
 void DrawVibration(Canvas& c)
 {
     static const wchar_t* const kModes[3] = { L"不震动", L"原版", L"加强" };
@@ -445,6 +455,64 @@ void DrawVibration(Canvas& c)
     DrawSwitch(c, kRight - 36, y + 12, P_MATES, cfg.shareMates);
     y = DrawRow(c, top, 2, L"共享对手震动", L"比赛中，对手的手柄震，你的也震");
     DrawSwitch(c, kRight - 36, y + 12, P_RIVALS, cfg.shareRivals);
+    DrawPads(c, top + 3 * kRow + 10);
+}
+
+// The switch that lets every pad do what the game lets one controller do alone (unlock.h), and below it what
+// that comes to, screen by screen.
+void DrawUnlock(Canvas& c)
+{
+    static const struct { const wchar_t* where; const wchar_t* what; } kItems[] = {
+        { L"标题画面", L"所有手柄都能按键进入" },
+        { L"菜单和暂停菜单", L"所有手柄都能操作" },
+        { L"选边界面", L"所有手柄都能确定和返回" },
+        { L"选球队、设阵型", L"同一方的手柄都能操作本方的界面" },
+        { L"比赛中暂停", L"没选边的手柄也能暂停" },
+        { L"攻防等级和战术", L"同一方的其他手柄也能调" },
+    };
+    const Theme& t = c.t;
+    float top = kPageTop;
+    DrawCard(c, top, 52);
+    c.Text(L"权限解锁", kLeft, top + 7, 250, 20, t.text);
+    c.Text(L"游戏只让一个控制器做的事，所有手柄都能做", kLeft, top + 27, 340, 17, t.mute, Canvas::Left, false, 8);
+    DrawSwitch(c, kRight - 36, top + 16, P_UNLOCK, Cfg().unlock);
+
+    top += 52 + 10;
+    const float rowH = 32;
+    const int count = (int)(sizeof kItems / sizeof kItems[0]);
+    DrawCard(c, top, rowH * count);
+    for (int i = 0; i < count; i++) {
+        const float y = top + i * rowH;
+        if (i > 0) DrawLine(c, y);
+        c.Text(kItems[i].where, kLeft, y, 124, rowH, Cfg().unlock ? t.text : t.mute);
+        c.Text(kItems[i].what, kLeft + 128, y, kRight - kLeft - 128, rowH, Cfg().unlock ? t.sub : t.mute, Canvas::Left, false, 8.5f);
+    }
+}
+
+// Co-op mode: three things the game decides in its code (coop.h).
+void DrawCoop(Canvas& c)
+{
+    static const wchar_t* const kPartners[3] = { L"0", L"1", L"2" };
+    static const wchar_t* const kCursor[2] = { L"原版", L"同友谊赛" };
+    static const wchar_t* const kLimit[2] = { L"最多 3 人", L"不限" };
+    const Theme& t = c.t;
+    const Config& cfg = Cfg();
+    const float top = kPageTop;
+    DrawCard(c, top, 3 * kRow);
+    float y = DrawRow(c, top, 0, L"计算机搭档", L"一方只有 1 人时补几个（原版 2）；暂停后继续时生效", 290);
+    DrawChoice(c, kRight, y + 7, P_PARTNERS, kPartners, 3, 40, cfg.coopPartners);
+    y = DrawRow(c, top, 1, L"光标切换", L"传球后何时换到接球人，原版要等他接近球", 270);
+    DrawChoice(c, kRight, y + 7, P_CURSOR, kCursor, 2, 66, cfg.coopFriendly ? 1 : 0);
+    y = DrawRow(c, top, 2, L"每方人数", L"选不限：第 4 人起没有名牌，半场统计表会错行", 270);
+    DrawChoice(c, kRight, y + 7, P_LIMIT, kLimit, 2, 66, cfg.coopNoLimit ? 1 : 0);
+
+    // How that stands in the game right now.
+    const float below = top + 3 * kRow + 10;
+    DrawCard(c, below, kRow);
+    const bool own = cfg.coopPartners == 2 && !cfg.coopFriendly && !cfg.coopNoLimit;
+    c.Dot(31, below + kRow / 2, 3.5f, w.coop.trouble ? t.warn : own ? t.mute : t.live);
+    c.Text(w.coop.text.empty() ? std::wstring(L"还没有看过游戏") : w.coop.text, 42, below + 5, kRight - 42, 19, t.text);
+    c.Text(own ? L"三项都是原版：不动游戏" : L"只在合作模式的比赛里起作用，别的比赛不变", 42, below + 23, kRight - 42, 16, t.mute, Canvas::Left, false, 8);
 }
 
 // What PS5 pads show on top of the vibration.
@@ -516,7 +584,8 @@ void Paint(HDC dc)
     w.hits.clear();
     c.Fill(0, 0, kW, kH, 0, t.win);
 
-    static const struct { const wchar_t* name; float width; } kTabs[PageCount] = { { L"手柄", 56 }, { L"震动", 56 }, { L"PS 手柄", 76 } };
+    static const struct { const wchar_t* name; float width; } kTabs[PageCount] = { { L"震动", 56 }, { L"PS 手柄", 76 }, { L"权限解锁", 76 },
+                                                                                   { L"合作模式", 76 } };
     float x = 12;
     for (int i = 0; i < PageCount; i++) {
         const Rc r = { x, 10, kTabs[i].width, 30 };
@@ -533,17 +602,21 @@ void Paint(HDC dc)
 
     const wchar_t* hint = L"";
     switch (w.page) {
-    case PageInfo:
-        DrawPads(c);
-        hint = L"「试一下」让这只手柄震一下，认一认哪只是哪只。电量一分钟读一次，低了会在主窗口提醒。";
-        break;
     case PageVibration:
         DrawVibration(c);
-        hint = L"游戏自己的「手柄振动」也要开着（系统设置 → 比赛和镜头）。每只手柄的开关在「手柄」页。";
+        hint = L"「试一下」让这只手柄震一下，认一认哪只是哪只。游戏自己的「手柄振动」也要开着（系统设置 → 比赛和镜头）。";
         break;
     case PagePlayStation:
         DrawPlayStation(c);
         hint = L"灯光在手柄入座之后生效，不用等游戏运行；球衣色、雷达色要进了比赛才有。退出本工具，手柄恢复原样。";
+        break;
+    case PageUnlock:
+        DrawUnlock(c);
+        hint = L"改的是运行中游戏的数据，不动游戏文件；关掉开关或退出本工具，游戏恢复原样。只支持 PES2021.exe 1.1.0.0。";
+        break;
+    case PageCoop:
+        DrawCoop(c);
+        hint = L"这三项改的是运行中游戏的代码，只支持 PES2021.exe 1.1.0.0；改回原版或退出本工具时还原。";
         break;
     }
 
@@ -656,7 +729,7 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         break;
     case WM_DESTROY:
-        Log(L"手柄窗口: 关闭");
+        Log(L"高级设置窗口: 关闭");
         KillTimer(hwnd, T_REFRESH);
         w.hwnd = nullptr;
         w.hover = w.pressed = P_NONE;
@@ -720,8 +793,9 @@ void ShowPads(const PadsHost& host)
     w.sound = SoundTaken();
     w.looks = 0;
     w.rows.clear();
+    w.coop = host.coop ? host.coop() : CoopNote();
     Refresh();
-    Log(L"手柄窗口: 打开（%d 只手柄）", (int)w.rows.size());
+    Log(L"高级设置窗口: 打开（%d 只手柄）", (int)w.rows.size());
 
     const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU, exStyle = WS_EX_DLGMODALFRAME;
     const int dpi = (int)GetDpiForWindow(host.owner);
@@ -738,7 +812,7 @@ void ShowPads(const PadsHost& host)
         x = std::max((int)monitor.rcWork.left, std::min(x, (int)monitor.rcWork.right - width));
         y = std::max((int)monitor.rcWork.top, std::min(y, (int)monitor.rcWork.bottom - height));
     }
-    HWND hwnd = CreateWindowExW(exStyle, kClass, L"手柄", style, x, y, width, height, host.owner, nullptr, host.inst, nullptr);
+    HWND hwnd = CreateWindowExW(exStyle, kClass, L"高级设置", style, x, y, width, height, host.owner, nullptr, host.inst, nullptr);
     if (hwnd) ShowWindow(hwnd, SW_SHOW);
 }
 

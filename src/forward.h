@@ -8,7 +8,7 @@
 // what was written - the game cannot tell (doc/settings-protocol.md, section 7.13; tried with the real pad and
 // the running game on 2026-12-18 and -19).
 //
-// On unless the user switches it off ("[Pads] Bluetooth=0"; "蓝牙完整功能" in the pads window). A pad is taken -
+// On unless the user switches it off ("[Pads] Bluetooth=0"; "蓝牙完整功能" in the advanced settings window). A pad is taken -
 // opened, which is what makes it change - once its link has been up for half a second and one of two things
 // holds. Either no game runs: the pad then shakes, shines and tells its battery without a game, and its input is
 // written as soon as a game holds it (since 2026-12-24; before that a pad was only taken in a running game, and

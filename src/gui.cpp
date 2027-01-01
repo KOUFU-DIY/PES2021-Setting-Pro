@@ -2,6 +2,7 @@
 // Everything in it is drawn by the program itself (see draw.h); there are no child controls.
 // Every change is written to settings.dat immediately.
 #include "app.h"
+#include "coop.h"
 #include "diag.h"
 #include "draw.h"
 #include "ds5.h"
@@ -122,6 +123,8 @@ struct App {
     LiveGame live;
     RumbleBridge rumble;
     PadUnlock unlock;
+    coop::Patcher coop;                 // what of the game's code is changed for co-op mode (coop.h)
+    CoopNote coopNote;                  // ... and a word on how that stands, for the window
 
     // what the window shows
     PadLabel slotLabel[8];
@@ -270,6 +273,55 @@ bool Enabled(int id)
 
 // ---------------------------------------------------------------- state shown in the window
 
+// Co-op mode (coop.h): makes the running game's code say what the options say, and keeps a word about how that
+// stands. Looked at every time the game is looked at: the game may have been started anew, and then its code is
+// its own again. Nothing is written unless an option differs from the game's own.
+void SyncCoop(LiveGame::State state)
+{
+    coop::Wanted want;
+    want.partners = g->cfg.coopPartners;
+    want.friendly = g->cfg.coopFriendly;
+    want.noLimit = g->cfg.coopNoLimit;
+    CoopNote note;
+    if (state == LiveGame::NotRunning) {
+        g->coop.Forget();
+        note.text = want.Own() ? L"游戏未运行" : L"游戏未运行：启动后自动写入";
+    } else if (state == LiveGame::WrongBuild) {
+        note.text = L"这个版本的游戏不支持，不改";
+        note.trouble = !want.Own();
+    } else if (state == LiveGame::NoAccess || !g->live.Writable()) {
+        note.text = L"访问不了游戏（权限不足），不改";
+        note.trouble = !want.Own();
+    } else if (state != LiveGame::Ready) {
+        note.text = L"游戏正在启动";
+    } else {
+        coop::GameCode code(g->live.Process(), g->live.Base());
+        const coop::Report r = g->coop.Sync(code, want, g->live.Pid());
+        for (const std::wstring& line : r.lines) Log(L"合作模式: %s", line.c_str());
+        if (r.undone) note.text = Fmt(L"游戏运行中：有 %d 处没有改成，原因在日志里", r.undone);
+        else if (r.ours && r.foreign) note.text = Fmt(L"游戏运行中：已改 %d 处；另有 %d 处别的程序改过，没有动", r.ours, r.foreign);
+        else if (r.ours) note.text = Fmt(L"游戏运行中：已改 %d 处", r.ours);
+        else if (r.foreign) note.text = Fmt(L"游戏运行中：有 %d 处别的程序改过，没有动", r.foreign);
+        else note.text = L"游戏运行中：没有改动";
+        note.trouble = r.undone > 0;
+    }
+    if (note.text == g->coopNote.text && note.trouble == g->coopNote.trouble) return;
+    const bool news = note.trouble && !g->coopNote.trouble;
+    g->coopNote = note;
+    Log(L"合作模式: %s", note.text.c_str());
+    // What the user asked for and did not get is said in the main window too, once.
+    if (news) SetStatus(L"合作模式的设置没有全部生效：" + note.text + L"。");
+}
+
+// Puts the game's code back as it was, before this program ends.
+void RestoreCoop()
+{
+    if (g->customPath || g->live.Open() != LiveGame::Ready) return;
+    coop::GameCode code(g->live.Process(), g->live.Base());
+    const coop::Report r = g->coop.Restore(code);
+    for (const std::wstring& line : r.lines) Log(L"合作模式: %s", line.c_str());
+}
+
 // The option "the radar colours go back to 'as the kits' whenever a match begins" (its switch is in the system
 // settings window): a colour that was picked for the kits of one match does not fit those of the next.
 // Looked at twice a second. A match begins when the game is seen without a match and then with one; a match that
@@ -327,6 +379,8 @@ void UpdateGame()
         g->gameReady = false;
         title = L"未连接游戏";
         detail = L"正在编辑指定的设置文件";
+        g->coopNote = CoopNote();
+        g->coopNote.text = L"没有连接游戏，不改";
     } else {
         const LiveGame::State state = g->live.Open();
         const bool wasReady = g->gameReady;
@@ -369,6 +423,7 @@ void UpdateGame()
             break;
         }
         }
+        SyncCoop(state);
     }
     if (title == g->gameTitle && detail == g->gameDetail && dot == g->gameDot && canApply == g->canApply) return;
     Log(L"游戏: %s %s", title.c_str(), detail.c_str());
@@ -993,7 +1048,7 @@ void ShowPlayers()
 std::wstring PadName(const PadDevice& d);
 void ShakePad(const std::wstring& path, int pulses);
 
-// Every connected pad as the pads window shows it: in the order of the controllers, those without one last.
+// Every connected pad as the advanced settings window shows it: in the order of the controllers, those without one last.
 std::vector<PadRow> PadRows()
 {
     std::vector<PadRow> rows;
@@ -1043,10 +1098,11 @@ void ShowPadsWindow()
         g->cfg.Save();
         ApplyVibration();
         ApplyUnlock();
-        UpdateGame();
+        UpdateGame();       // (what co-op mode asks of the game's code is seen to there)
         Repaint();
     };
     host.shake = [](const std::wstring& path) { ShakePad(path, 1); };
+    host.coop = []() { return g->coopNote; };
     ShowPads(host);
 }
 
@@ -1060,7 +1116,7 @@ void Activate(int id)
         { E_UPDATE, L"更新所有手柄" }, { E_UP, L"上移" }, { E_DOWN, L"下移" }, { E_APPLY, L"应用" },
         { E_KBD, L"开关:1号控制器留空" }, { E_AUTOAPPLY, L"开关:自动应用" }, { E_VERSION, L"版本" },
         { E_KEYS, L"按键" }, { E_SETTINGS, L"游戏设置" }, { E_SYSTEM, L"系统设置" }, { E_PLAYERS, L"玩家资料" }, { E_HELP, L"快捷键" },
-        { E_PADS, L"手柄" },
+        { E_PADS, L"高级设置" },
     };
     for (const auto& n : kNames)
         if (n.id == id) Log(L"点击: %s（选中的位置=%d）", n.name, g->selected);
@@ -1322,7 +1378,7 @@ void PaintMain(HDC dc)
 
     // the ways into the other windows
     static const struct { const wchar_t* title; const wchar_t* inside; } kEntryText[kEntries] = {
-        { L"手柄…", L"震动 · 灯光" },
+        { L"高级设置…", L"手柄 · 合作" },
         { L"游戏设置…", L"显示 · 键盘" },
         { L"系统设置…", L"画面 · 镜头" },
         { L"玩家资料…", L"32 套数据" },
@@ -2244,6 +2300,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_DESTROY:
         Log(L"窗口关闭");
         StopBuzz();
+        RestoreCoop();
         g->unlock.Stop();
         g->rumble.Stop();
         TrayRemove();
