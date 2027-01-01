@@ -12,6 +12,9 @@
 //   - In a running match the game does not even read the pads that are on no side. Their pause button works all
 //     the same: the press is seen here and the game's own flag for "a pause is asked for" is set; the game then
 //     pauses by itself, in the name of controller 1.
+//   - A team takes its attack/defence level and its instruction switches from the first of its side's controllers
+//     only. What the others of the side press for them is seen here as well, and carried out in the team's data
+//     the way the game does it for that one.
 // All of it is written into the running game and taken back again: when the screen changes, when the match goes
 // on, when the option is switched off and when the program ends. What is where, and how it was found and tried,
 // is in doc/settings-protocol.md, section 7.15.

@@ -62,6 +62,27 @@ const uint8_t kNeither = 1;                             // a cursor's side: 0 ho
 const uint64_t kRvaScene = 0x36F3FB8, kScenePads = 0x168;       // the way to the match's own record of the buttons
 const uint64_t kMatchPads = 0x8BF0, kVtPads = 0x2599A88, kVtPadsShared = 0x2598BD8;
 const uint64_t kPadsRead = 0x4, kPadRead = 0xBBE0;      // in its block: by controller, 1 = the match reads this pad
+// The teams of a match, for the commands of a whole team (TeamCommands):
+const uint64_t kMatchTeams[2] = { 0x1910, 0x1938 };     // the references to the two teams' TeamAIInfo, home first,
+const uint64_t kVtTeams = 0x2596CD8, kVtTeamsShared = 0x2596C38;
+const uint64_t kTeamRead = 0x4, kTeamWritten = 0xC148;  // its two copies (0xC144 bytes each);
+const uint64_t kTeamLevel = 0xB8A4, kTeamLevelAt = 0xB8C0;      // in a copy: the attack/defence level, 0..4, and
+                                                        // the match's clock when it was last set,
+const uint64_t kTeamTactics = 0x8E08;                   // and the tactics: first the number of the preset in use, 0..2,
+const uint64_t kTacSlots = 0xEF8, kTacSlot = 0x70;      // then the four instructions of each preset (exe+0x8C6430) -
+const uint64_t kSlotOn = 0x30;                          // which one it is (first; up to 17) and whether it is on;
+const uint64_t kTacAuto = 0x1466;                       // not 0: the game sets the level itself
+const uint64_t kInfoClock = 0x1198;                     // MatchInfo: the match's clock, a tick a frame
+const uint64_t kCursorsBytes = 0x114C;                  // one copy of CursorInfo: the 24 cursors and, near its end,
+const uint64_t kCursorKinds = 0x10E8;                   // a number for each of them (4: its grade is in the cursor)
+const uint64_t kCursorFixed = 0x6, kCursorOut = 0xD, kCursorPlayer = 0x20, kCursorGrade = 0x68;
+const int kPlayers = 22;                                // the player a cursor holds: 0..10 home, 11..21 away
+const uint64_t kRvaRate = 0x351AE54;                    // (float) the frames of a second, as the match counts them,
+const uint64_t kRvaSetup = 0x3704E38, kSetupRate = 0x9C, kSetupMode = 0xF0;    // the same as a number, and the mode
+const uint64_t kRvaModes = 0x34FC9C0;                   // by mode, 16 bytes each: its kind
+const int kModes = 0x3D, kNoCommands = 10;              // ... in that kind no team takes commands (exe+0xA55CF0)
+const uint64_t kUp = 1ull << 12, kDown = 1ull << 13, kLeft = 1ull << 14, kRight = 1ull << 15;   // among the buttons
+const uint64_t kL2 = 1ull << 4, kL1 = 1ull << 6;        // of a pad (the numbers of the key table's slots)
 
 const wchar_t kNoMenu[] = L"没有菜单";
 
@@ -386,6 +407,73 @@ bool LookPlay(const Mem& m, const Look& s, Play& p)
         const int32_t user = At<int32_t>(cursor, kCursorUser);
         if (user >= 0 && user < kControllers && (p.read >> user & 1) && cursor[kCursorSide] != kNeither) p.playing |= 1u << user;
     }
+    return true;
+}
+
+// What the teams of a match take their commands from, and where their data is.
+struct Teams {
+    uint64_t data[2] = {};              // each team's block, home first
+    int32_t clock = 0;                  // the match's clock
+    int32_t window = 0;                 // how many ticks two presses may be apart to count as a double press
+    uint32_t read = 0;                  // the controllers whose pad the match reads, as bits
+    int commander[2] = { -1, -1 };      // the cursor a team takes its commands from; -1: nobody's, or not known
+    int cursor[kControllers];           // each controller's cursor, -1: none
+    int team[kControllers];             // ... and the team it is on: 0 home, 1 away
+    int user[kCursors];                 // each cursor's controller, -1: none
+};
+
+// The game's own rule for whose command a team takes (exe+0x4F8350, exe+0x4FD4B0): that of the first cursor that
+// holds a player of the team (exe+0xA67010). That is how it goes as long as the team has an ordinary cursor with
+// a player at all (exe+0xA55D40) and the mode takes commands (exe+0xA55CF0); where it goes by cursors that are
+// fixed to one player instead (exe+0xA66F50), no commander is named here and the team is left alone.
+// False as LookPlay, or when something is not the way it was found.
+bool LookTeams(const Mem& m, const Look& s, Teams& t)
+{
+    Play p;
+    if (!LookPlay(m, s, p)) return false;
+    const uint64_t base = m.io.base;
+    t = Teams();
+    t.read = p.read;
+    for (int k = 0; k < 2; k++) {
+        const uint64_t shared = m.U64(s.match + kMatchTeams[k] + kRefShared);
+        if (!shared || m.U64(s.match + kMatchTeams[k]) != base + kVtTeams || m.U64(shared) != base + kVtTeamsShared) return false;
+        t.data[k] = m.U64(shared + kSharedBlock);
+        if (!t.data[k]) return false;
+    }
+    // (LookPlay has just made sure of these two)
+    const uint64_t info = m.U64(m.U64(s.match + kMatchInfo + kRefShared) + kSharedBlock);
+    const uint64_t cursors = m.U64(m.U64(s.match + kMatchCursors + kRefShared) + kSharedBlock);
+    const uint64_t setup = m.U64(base + kRvaSetup);
+    uint8_t placed[kCursorsBytes];
+    float rate = 0;
+    int32_t ticks = 0, mode = 0, kind = 0;
+    if (!info || !cursors || !setup || !m.Get(info + kInfoRead + kInfoClock, t.clock) || !m.Read(cursors + kCursorsRead, placed, sizeof placed) ||
+        !m.Get(base + kRvaRate, rate) || !m.Get(setup + kSetupRate, ticks) || !m.Get(setup + kSetupMode, mode) ||
+        !m.Get(base + kRvaModes + 16 * (uint64_t)(mode >= 0 && mode < kModes ? mode : 0), kind))
+        return false;
+    if (!(rate >= 10 && rate <= 1000) || ticks < 10 || ticks > 1000) return false;
+    t.window = (int32_t)((float)(uint32_t)(rate * 0.25f + 0.5f) * ((float)ticks / rate));     // a quarter of a second (exe+0x8B9030)
+    for (int i = 0; i < kControllers; i++) t.cursor[i] = t.team[i] = -1;
+    bool ordinary[2] = {};
+    for (int i = 0; i < kCursors; i++) {
+        const uint8_t* c = placed + kCursorSize * i;
+        const int32_t user = At<int32_t>(c, kCursorUser), number = At<int32_t>(placed, kCursorKinds + 4 * i);
+        const uint32_t player = At<uint32_t>(c, kCursorPlayer);
+        const int32_t grade = number == 4 ? c[kCursorGrade] : number;
+        const bool plain = !c[kCursorFixed] && !c[kCursorOut];
+        t.user[i] = user >= 0 && user < kControllers ? user : -1;
+        if (player < (uint32_t)kPlayers) {
+            const int of = player >= (uint32_t)kPlayers / 2 ? 1 : 0;
+            if (t.commander[of] < 0) t.commander[of] = i;
+            ordinary[of] = ordinary[of] || (plain && grade <= 3);
+        }
+        if (t.user[i] >= 0 && t.cursor[t.user[i]] < 0 && plain && (c[kCursorSide] == 0 || c[kCursorSide] == 2)) {
+            t.cursor[t.user[i]] = i;
+            t.team[t.user[i]] = c[kCursorSide] == 0 ? 0 : 1;
+        }
+    }
+    for (int k = 0; k < 2; k++)
+        if (!ordinary[k] || kind == kNoCommands) t.commander[k] = -1;
     return true;
 }
 
@@ -719,6 +807,170 @@ struct PauseButton {
     }
 };
 
+// ---- the commands of a whole team
+// A team takes its attack/defence level and its instruction switches from one cursor only (LookTeams); what the
+// other pads of the side press for them comes to nothing (seen in the running game, 2027-01-01: of two pads on one
+// side the second changed nothing). The game does recognise those presses, each cursor for itself, but its
+// record of them is there for an instant inside a frame only and cannot be watched from outside. So the presses
+// are recognised here as the game recognises them - up or down twice within a quarter of a second, with neither
+// L2 nor L1 held, for the level (exe+0x8B9030, exe+0x8B8A50); a direction with L2 held for a switch - and carried
+// out as the game carries them out for its one cursor: the level is counted up or down and the clock put beside
+// it (exe+0x4F8350), the switch is turned over (exe+0x4FD4B0, exe+0xA42880). Both copies of the team's data are
+// written, with the game held still.
+// Left alone: the preset tactics (changing them moves whole blocks of data), and a team that lets the game set
+// its level - there the game would set it back.
+struct TeamCommands {
+    Io& io;
+    Mem m;
+    bool hasBefore = false;             // what every pad held at the last look is known
+    uint64_t before[kControllers] = {};
+    struct Tap {
+        bool waiting = false;           // pressed once, and the match's clock then
+        int32_t at = 0;
+    } taps[kControllers][2];            // up, down
+
+    explicit TeamCommands(Io& i) : io(i), m(i) {}
+
+    void Forget()
+    {
+        hasBefore = false;
+        for (auto& pad : taps)
+            for (Tap& tap : pad) tap = Tap();
+    }
+
+    // Once per look. True when something was written.
+    bool LookNow(const Look& s)
+    {
+        if (!s.match || s.pause) {
+            Forget();
+            return false;
+        }
+        const uint64_t directions = kUp | kDown | kLeft | kRight;
+        uint64_t held[kControllers] = {};
+        bool pressed = false, waiting = false;
+        for (int i = 0; i < kControllers; i++) {
+            held[i] = s.pads[i] ? Held(m, s.pads[i]) : 0;
+            pressed = pressed || (hasBefore && (held[i] & ~before[i] & directions));
+            waiting = waiting || taps[i][0].waiting || taps[i][1].waiting;
+        }
+        bool wrote = false;
+        Teams t;
+        if ((pressed || waiting) && LookTeams(m, s, t)) {
+            for (int i = 0; i < kControllers; i++) {
+                // Too late for the second press. (A press is seen here up to a tick after the game has seen it, the
+                // first as well as the second: one tick more is let through, so that nothing the game would take from
+                // its own cursor is turned down here.)
+                for (Tap& tap : taps[i])
+                    if (tap.waiting && (uint32_t)(t.clock - tap.at) > (uint32_t)t.window + 1) tap.waiting = false;
+                const uint64_t now = hasBefore ? held[i] & ~before[i] & directions : 0;
+                if (!now || t.cursor[i] < 0 || !(t.read >> i & 1)) continue;
+                int level = 0, slot = -1;
+                if (held[i] & kL2) {
+                    slot = now & kUp ? 0 : now & kDown ? 1 : now & kLeft ? 2 : 3;
+                } else if (!(held[i] & kL1)) {
+                    for (int d = 0; d < 2; d++) {
+                        if (!(now & (d ? kDown : kUp))) continue;
+                        Tap& tap = taps[i][d];
+                        if (tap.waiting) level = d ? -1 : 1;
+                        else tap.at = t.clock;
+                        tap.waiting = !tap.waiting;
+                    }
+                }
+                if (!level && slot < 0) continue;
+                const int team = t.team[i];
+                // (the team's own cursor: the game takes this press itself; no commander: it goes by another rule)
+                if (t.commander[team] < 0 || t.commander[team] == t.cursor[i]) continue;
+                wrote = Carry(i, team, level, slot) || wrote;
+            }
+        } else if (pressed || waiting) {
+            for (auto& pad : taps)
+                for (Tap& tap : pad) tap = Tap();       // not to be known now: nothing is kept for later
+        }
+        memcpy(before, held, sizeof held);
+        hasBefore = true;
+        return wrote;
+    }
+
+    // Counts a team's level up or down, or turns one of its switches over: in both copies, with the game held
+    // still and everything looked at once more. False: not now, nothing was written.
+    bool Carry(int who, int team, int level, int slot)
+    {
+        const wchar_t* side = team ? L"客队" : L"主队";
+        const wchar_t* way = slot < 0 ? (level > 0 ? L"上" : L"下") : slot == 0 ? L"上" : slot == 1 ? L"下" : slot == 2 ? L"左" : L"右";
+        std::wstring said;
+        bool done = false;
+        for (int attempt = 0; attempt < 20 && said.empty(); attempt++) {
+            if (attempt) io.Nap();
+            Frozen still(io);
+            try {
+                const Look s = LookAt(m);
+                Teams t;
+                if (!s.match || s.pause || !LookTeams(m, s, t)) {
+                    said = Fmt(L"控制器 %d 的命令没有执行：比赛这时不在进行中", who + 1);
+                    break;
+                }
+                if (t.cursor[who] < 0 || t.team[who] != team || t.commander[team] < 0 || t.commander[team] == t.cursor[who]) {
+                    said = Fmt(L"控制器 %d 的命令没有执行：光标的情况刚变了", who + 1);
+                    break;
+                }
+                const uint64_t copies[2] = { t.data[team] + kTeamRead, t.data[team] + kTeamWritten };
+                const int first = t.user[t.commander[team]] + 1;
+                int32_t preset[2] = {};
+                if (!m.Get(copies[0] + kTeamTactics, preset[0]) || !m.Get(copies[1] + kTeamTactics, preset[1])) continue;
+                if (preset[0] != preset[1]) continue;           // the game is just changing it: once more
+                if (preset[0] < 0 || preset[0] > 2) {
+                    said = Fmt(L"控制器 %d 的命令没有执行：球队的数据不是预期的样子", who + 1);
+                    break;
+                }
+                if (slot < 0) {
+                    int32_t have[2] = {};
+                    uint8_t itself[2] = {};
+                    if (!m.Get(copies[0] + kTeamLevel, have[0]) || !m.Get(copies[1] + kTeamLevel, have[1]) ||
+                        !m.Get(copies[0] + kTeamTactics + kTacAuto, itself[0]) || !m.Get(copies[1] + kTeamTactics + kTacAuto, itself[1]))
+                        continue;
+                    if (have[0] != have[1]) continue;
+                    if (have[0] < 0 || have[0] > 4) {
+                        said = Fmt(L"控制器 %d 的命令没有执行：球队的数据不是预期的样子", who + 1);
+                        break;
+                    }
+                    if (itself[0] || itself[1]) {
+                        said = Fmt(L"控制器 %d 连按了两下方向键%s：%s开着自动调节攻防等级，不改", who + 1, way, side);
+                        break;
+                    }
+                    const int32_t to = have[0] + level < 0 ? 0 : have[0] + level > 4 ? 4 : have[0] + level;
+                    for (uint64_t copy : copies) {
+                        if (to != have[0]) m.Put<int32_t>(copy + kTeamLevel, to);
+                        m.Put<int32_t>(copy + kTeamLevelAt, t.clock);
+                    }
+                    said = to != have[0] ? Fmt(L"写入：%s攻防等级 %d -> %d（控制器 %d 连按两下方向键%s；这一方的命令游戏只认控制器 %d）", side, have[0], to,
+                                               who + 1, way, first)
+                                         : Fmt(L"写入：%s攻防等级已经是 %d，只记下时刻（控制器 %d 连按两下方向键%s）", side, to, who + 1, way);
+                } else {
+                    const uint64_t at = kTeamTactics + kTacSlots + (uint64_t)(slot + 4 * preset[0]) * kTacSlot;
+                    int32_t which[2] = {};
+                    uint8_t on[2] = {};
+                    if (!m.Get(copies[0] + at, which[0]) || !m.Get(copies[1] + at, which[1]) || !m.Get(copies[0] + at + kSlotOn, on[0]) ||
+                        !m.Get(copies[1] + at + kSlotOn, on[1]))
+                        continue;
+                    if (on[0] != on[1] || which[0] != which[1]) continue;
+                    if (on[0] > 1 || which[0] < 0 || which[0] > 17) {
+                        said = Fmt(L"控制器 %d 的命令没有执行：球队的数据不是预期的样子", who + 1);
+                        break;
+                    }
+                    for (uint64_t copy : copies) m.Put<uint8_t>(copy + at + kSlotOn, on[0] ? 0 : 1);
+                    said = Fmt(L"写入：%s战术开关 %d %s -> %s（控制器 %d 按住 L2 按了方向键%s；这一方的命令游戏只认控制器 %d）", side, slot + 1,
+                               on[0] ? L"开" : L"关", on[0] ? L"关" : L"开", who + 1, way, first);
+                }
+                done = true;
+            } catch (const Odd&) {      // caught in the middle of something
+                continue;
+            }
+        }
+        io.Say(said.empty() ? Fmt(L"控制器 %d 的命令没有执行：游戏一直在改这块数据", who + 1) : said);
+        return done;
+    }
+};
+
 } // namespace
 
 // The game's own mask on the screen that is up: 0 on the title screen, 1 everywhere else. The game sets it to 1
@@ -955,6 +1207,7 @@ void Run(Io& io, double minutes, bool follow)
     bool hasSides = false;
     uint32_t sidesSince = 0;                // ... and the frame they were first seen in
     PauseButton button(io);
+    TeamCommands commands(io);
     bool turns = false;                     // in the team selection a controller listens to another one's pad
     bool hasHeld = false;                   // ... what was held on every controller's pad at the last look is known
     uint64_t heldBefore[kControllers] = {};
@@ -991,6 +1244,7 @@ void Run(Io& io, double minutes, bool follow)
             }
             const std::wstring reason = WhyNot(s);
             if (follow && button.LookNow(s)) continue;
+            if (follow && commands.LookNow(s)) continue;
             std::vector<std::pair<int, uint64_t>> now;
             for (int i = 0; i < kControllers; i++)
                 if (s.sides[i].there) now.push_back({ i, s.sides[i].window });
